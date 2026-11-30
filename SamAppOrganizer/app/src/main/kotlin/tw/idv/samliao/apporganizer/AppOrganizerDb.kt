@@ -55,14 +55,22 @@ class AppOrganizerDb(context: Context) : SQLiteOpenHelper(context, "app_organize
         if (oldVersion < 9) mergeDefaultFolders(db)
         if (oldVersion < 10) {
             createFolderIndexTable(db)
-            db.execSQL("INSERT OR REPLACE INTO folder_index(package_name, folder_id) SELECT package_name, folder_id FROM assignments")
-            db.execSQL("INSERT OR REPLACE INTO folder_index(package_name, folder_id) SELECT package_name, '$UNCATEGORIZED' FROM manual_uncategorized")
+            db.execSQL("INSERT OR REPLACE INTO folder_index(package_name, folder_id, weight) SELECT package_name, folder_id, 90 FROM assignments")
+            db.execSQL("INSERT OR REPLACE INTO folder_index(package_name, folder_id, weight) SELECT package_name, '$UNCATEGORIZED', 90 FROM manual_uncategorized")
         }
         if (oldVersion < 11) mergeDefaultFolders(db)
-        if (oldVersion < 12) {
+        if (oldVersion in 10..11 && !folderIndexHasWeight(db)) {
             db.execSQL("ALTER TABLE folder_index ADD COLUMN weight INTEGER NOT NULL DEFAULT 20")
-            db.execSQL("UPDATE folder_index SET weight = 90 WHERE package_name IN (SELECT package_name FROM assignments)")
-            db.execSQL("UPDATE folder_index SET weight = 90 WHERE package_name IN (SELECT package_name FROM manual_uncategorized)")
+            db.execSQL(
+                """
+                UPDATE folder_index SET weight = 90 WHERE EXISTS (
+                    SELECT 1 FROM assignments
+                    WHERE assignments.package_name = folder_index.package_name
+                    AND assignments.folder_id = folder_index.folder_id
+                )
+                """.trimIndent()
+            )
+            db.execSQL("UPDATE folder_index SET weight = 90 WHERE folder_id = '$UNCATEGORIZED' AND package_name IN (SELECT package_name FROM manual_uncategorized)")
         }
         if (oldVersion < 13) mergeDefaultFolders(db)
     }
@@ -353,6 +361,15 @@ class AppOrganizerDb(context: Context) : SQLiteOpenHelper(context, "app_organize
             "CREATE TABLE IF NOT EXISTS folder_index (package_name TEXT PRIMARY KEY, folder_id TEXT NOT NULL, weight INTEGER NOT NULL)"
         )
     }
+
+    private fun folderIndexHasWeight(db: SQLiteDatabase): Boolean =
+        db.rawQuery("PRAGMA table_info(folder_index)", null).use { cursor ->
+            val nameColumn = cursor.getColumnIndexOrThrow("name")
+            while (cursor.moveToNext()) {
+                if (cursor.getString(nameColumn) == "weight") return@use true
+            }
+            false
+        }
 
     private fun validateFolderIndex(values: List<Pair<String, String>>) {
         val folderIds = folders().map { it.id }.toSet() + UNCATEGORIZED
