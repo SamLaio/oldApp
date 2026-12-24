@@ -418,10 +418,13 @@ object QuickActions {
     private fun onOffShort(enabled: Boolean): String = if (enabled) "開" else "關"
 
     fun requestOverlayPermission(activity: android.app.Activity) {
-        activity.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${activity.packageName}")))
+        runCatching {
+            activity.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${activity.packageName}")))
+        }.onFailure { Toast.makeText(activity, R.string.action_failed, Toast.LENGTH_SHORT).show() }
     }
 
-    fun canDrawOverlays(context: Context): Boolean = Settings.canDrawOverlays(context)
+    fun canDrawOverlays(context: Context): Boolean =
+        runCatching { Settings.canDrawOverlays(context) }.getOrDefault(false)
 
     private fun canWriteSettings(context: Context): Boolean {
         if (Settings.System.canWrite(context)) return true

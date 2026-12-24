@@ -2,7 +2,6 @@ package tw.idv.samliao.quick.setting
 
 import android.app.Activity
 import android.Manifest
-import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
 
@@ -33,10 +32,11 @@ class PanelLauncherActivity : Activity() {
     }
 
     private fun openPanel() {
+        PanelHandleService.sync(this)
         if (!QuickActions.canDrawOverlays(this)) {
             QuickActions.requestOverlayPermission(this)
             return
         }
-        startService(Intent(this, FloatingPanelService::class.java))
+        FloatingPanelService.open(this)
     }
 }

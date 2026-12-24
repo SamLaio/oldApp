@@ -1,8 +1,10 @@
 package tw.idv.samliao.quick.setting
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
-import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
 import android.view.View
@@ -33,13 +35,13 @@ class EdgeHandleSettingsActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        PanelHandleService.sync(this)
         updateVisibilityButton()
     }
 
     private fun toggleHandle() {
         if (PanelHandleService.isEnabled(this)) {
             PanelHandleService.setEnabled(this, false)
-            stopService(Intent(this, PanelHandleService::class.java))
             DebugLog.write(this, "settings edge handle hidden")
             updateVisibilityButton()
             return
@@ -49,9 +51,14 @@ class EdgeHandleSettingsActivity : Activity() {
             return
         }
         PanelHandleService.setEnabled(this, true)
-        startService(Intent(this, PanelHandleService::class.java))
         DebugLog.write(this, "settings edge handle shown")
         updateVisibilityButton()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            runCatching { requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2002) }
+                .onFailure { DebugLog.write(this, "notification request failed: $it") }
+        }
     }
 
     private fun chooseWidth() = chooseValue(
@@ -71,7 +78,7 @@ class EdgeHandleSettingsActivity : Activity() {
             .setTitle(title)
             .setSingleChoiceItems(values.map { "$it dp" }.toTypedArray(), values.indexOf(current)) { dialog, index ->
                 save(values[index])
-                if (PanelHandleService.isEnabled(this)) startService(Intent(this, PanelHandleService::class.java))
+                PanelHandleService.sync(this)
                 dialog.dismiss()
             }
             .show()

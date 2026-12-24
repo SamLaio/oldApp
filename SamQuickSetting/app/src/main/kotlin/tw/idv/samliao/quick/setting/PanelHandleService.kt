@@ -1,17 +1,24 @@
 package tw.idv.samliao.quick.setting
 
+import android.app.AppOpsManager
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
-import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
+import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Point
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -19,16 +26,39 @@ import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.TextView
+import android.widget.Toast
 import kotlin.math.abs
 import kotlin.math.max
 
 class PanelHandleService : Service() {
     private lateinit var windowManager: WindowManager
     private var handleView: View? = null
-    private var handleParams: WindowManager.LayoutParams? = null
-    private val configReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == Intent.ACTION_CONFIGURATION_CHANGED) repositionHandle()
+    private val handler = Handler(Looper.getMainLooper())
+    private var active = false
+    private var lastRecoveryAt: Long? = null
+    private val overlayListener = AppOpsManager.OnOpChangedListener { _, _ ->
+        handler.post { if (active && !canRun(this)) stopHandle() }
+    }
+    private val attachListener = object : View.OnAttachStateChangeListener {
+        override fun onViewAttachedToWindow(view: View) = Unit
+
+        override fun onViewDetachedFromWindow(view: View) {
+            if (view !== handleView) return
+            handleView = null
+            if (!active) return
+            val previous = lastRecoveryAt
+            if (!canRun(this@PanelHandleService) ||
+                (previous != null && SystemClock.uptimeMillis() - previous < RECOVERY_COOLDOWN_MS)
+            ) {
+                stopHandle()
+                return
+            }
+            handler.postDelayed({
+                if (active && handleView == null) {
+                    lastRecoveryAt = SystemClock.uptimeMillis()
+                    refreshHandle()
+                }
+            }, 350L)
         }
     }
 
@@ -37,51 +67,93 @@ class PanelHandleService : Service() {
     override fun onCreate() {
         super.onCreate()
         windowManager = getSystemService(WindowManager::class.java)
-        val filter = IntentFilter(Intent.ACTION_CONFIGURATION_CHANGED)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(configReceiver, filter, RECEIVER_NOT_EXPORTED)
-        } else {
-            @Suppress("DEPRECATION")
-            registerReceiver(configReceiver, filter)
-        }
+        runCatching {
+            getSystemService(AppOpsManager::class.java).startWatchingMode(
+                AppOpsManager.OPSTR_SYSTEM_ALERT_WINDOW, packageName, overlayListener
+            )
+        }.onFailure { DebugLog.write(this, "edge handle permission watch failed: $it") }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        setEnabled(this, true)
+        if (!canRun(this)) {
+            stopHandle()
+            return START_NOT_STICKY
+        }
+        // 使用者可能剛允許通知，服務執行中也要更新同一則通知。
+        try {
+            startHandleForeground()
+        } catch (e: RuntimeException) {
+            DebugLog.write(this, "edge handle foreground failed: $e")
+            stopHandle()
+            return START_NOT_STICKY
+        }
+        // 視窗剛脫離時，由排定的恢復工作套用最新設定。
+        if (active && handleView == null) return START_STICKY
+        active = true
         refreshHandle()
-        return START_STICKY
+        return if (active) START_STICKY else START_NOT_STICKY
+    }
+
+    private fun startHandleForeground() {
+        val channel = NotificationChannel(CHANNEL_ID, getString(R.string.edge_handle_channel), NotificationManager.IMPORTANCE_LOW)
+        channel.setShowBadge(false)
+        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        val settings = Intent(this, EdgeHandleSettingsActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        val notification = Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_menu_preferences)
+            .setContentTitle(getString(R.string.edge_handle_active))
+            .setContentText(getString(R.string.edge_handle_notification))
+            .setContentIntent(PendingIntent.getActivity(this, 0, settings, PendingIntent.FLAG_IMMUTABLE))
+            .setOnlyAlertOnce(true)
+            .setOngoing(true)
+            .build()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun stopHandle() {
+        active = false
+        stopSelf()
     }
 
     override fun onDestroy() {
-        runCatching { unregisterReceiver(configReceiver) }
-        removeHandle()
+        active = false
+        handler.removeCallbacksAndMessages(null)
+        runCatching { getSystemService(AppOpsManager::class.java).stopWatchingMode(overlayListener) }
+        handleView?.let {
+            it.removeOnAttachStateChangeListener(attachListener)
+            runCatching { windowManager.removeView(it) }
+        }
+        handleView = null
+        stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        repositionHandle()
+        if (active && handleView != null) refreshHandle()
     }
 
     private fun refreshHandle() {
-        removeHandle()
-        showHandle()
-    }
-
-    private fun removeHandle() {
-        handleView?.let { runCatching { windowManager.removeView(it) } }
-        handleView = null
-        handleParams = null
+        if (!canRun(this)) return stopHandle()
+        try {
+            showHandle()
+        } catch (e: RuntimeException) {
+            DebugLog.write(this, "edge handle layout failed: $e")
+            stopHandle()
+        }
     }
 
     private fun showHandle() {
-        if (handleView != null) return
-
-        val visibleWidth = dp(widthDp(this))
-        val touchWidth = dp(touchWidthDp(this))
-        val height = dp(lengthDp(this))
-        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
         val screen = screenSize()
+        val touchWidth = dp(touchWidthDp(this)).coerceAtMost(screen.first)
+        val height = dp(lengthDp(this)).coerceAtMost(screen.second)
+        val visibleWidth = dp(widthDp(this)).coerceAtMost(touchWidth)
+        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
         val onRight = prefs.getBoolean(orientationKey(KEY_RIGHT), prefs.getBoolean(KEY_RIGHT, true))
         val yKey = orientationKey(KEY_Y_FRACTION)
         val savedY = when {
@@ -100,12 +172,19 @@ class PanelHandleService : Service() {
                 WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.START
+            gravity = Gravity.TOP or Gravity.LEFT
             applyFullScreenLayoutFlags()
             x = if (onRight) screen.first - touchWidth else 0
-            y = (savedY * screen.second).toInt().coerceIn(dp(72), yMax(screen.second, height))
+            y = clampY((savedY * screen.second).toInt(), screen.second, height)
         }
 
+        handleView?.let {
+            updateVisibleHandle(it, onRight, visibleWidth)
+            it.setOnTouchListener(handleTouchListener(params))
+            windowManager.updateViewLayout(it, params)
+            DebugLog.write(this, "edge handle reposition landscape=${isLandscape()} right=$onRight x=${params.x} y=${params.y} screen=${screen.first}x${screen.second}")
+            return
+        }
         val handle = FrameLayout(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
             addView(TextView(this@PanelHandleService).apply {
@@ -116,92 +195,79 @@ class PanelHandleService : Service() {
                 alpha = 0.86f
                 background = handleBackground(onRight)
             }, visibleHandleParams(onRight, visibleWidth))
-            setOnTouchListener(handleTouchListener(params, touchWidth, height))
+            setOnTouchListener(handleTouchListener(params))
+            addOnAttachStateChangeListener(attachListener)
         }
 
         windowManager.addView(handle, params)
         handleView = handle
-        handleParams = params
     }
 
-    private fun repositionHandle() {
-        val params = handleParams ?: return refreshHandle()
-        val view = handleView ?: return refreshHandle()
-        val visibleWidth = dp(widthDp(this))
-        val touchWidth = dp(touchWidthDp(this))
-        val height = dp(lengthDp(this))
-        val screen = screenSize()
-        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
-        val onRight = prefs.getBoolean(orientationKey(KEY_RIGHT), prefs.getBoolean(KEY_RIGHT, true))
-        val yKey = orientationKey(KEY_Y_FRACTION)
-        val savedY = when {
-            prefs.contains(yKey) -> prefs.getFloat(yKey, 0.5f)
-            isLandscape() -> 0.28f
-            else -> prefs.getFloat(KEY_Y_FRACTION, 0.5f)
-        }
-
-        params.width = touchWidth
-        params.height = height
-        params.x = if (onRight) screen.first - touchWidth else 0
-        params.y = (savedY * screen.second).toInt().coerceIn(dp(72), yMax(screen.second, height))
-        params.applyFullScreenLayoutFlags()
-        updateVisibleHandle(view, onRight, visibleWidth)
-        runCatching { windowManager.updateViewLayout(view, params) }
-        DebugLog.write(this, "edge handle reposition landscape=${isLandscape()} right=$onRight x=${params.x} y=${params.y} screen=${screen.first}x${screen.second}")
-    }
-
-    private fun handleTouchListener(params: WindowManager.LayoutParams, width: Int, height: Int): View.OnTouchListener {
-        val slop = ViewConfiguration.get(this).scaledTouchSlop
+    private fun handleTouchListener(params: WindowManager.LayoutParams): View.OnTouchListener {
+        val tapSlop = ViewConfiguration.get(this).scaledTouchSlop * 4
         var downRawX = 0f
         var downRawY = 0f
         var startX = 0
         var startY = 0
+        var tracking = false
         var moved = false
         return View.OnTouchListener { view, event ->
-            val screen = screenSize()
+            if (!active || view !== handleView) return@OnTouchListener false
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                downRawX = event.rawX
+                downRawY = event.rawY
+                startX = params.x
+                startY = params.y
+                moved = false
+                tracking = true
+                return@OnTouchListener true
+            }
+            if (!tracking) return@OnTouchListener false
             when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downRawX = event.rawX
-                    downRawY = event.rawY
-                    startX = params.x
-                    startY = params.y
-                    moved = false
-                    true
-                }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = (event.rawX - downRawX).toInt()
                     val dy = (event.rawY - downRawY).toInt()
-                    if (abs(dx) > slop || abs(dy) > slop) moved = true
-                    params.x = (startX + dx).coerceIn(0, screen.first - width)
-                    params.y = (startY + dy).coerceIn(dp(72), yMax(screen.second, height))
-                    windowManager.updateViewLayout(view, params)
-                    true
+                    if (!moved && abs(dx) <= tapSlop && abs(dy) <= tapSlop) return@OnTouchListener true
+                    moved = true
+                    val (width, height) = screenSize()
+                    params.x = (startX + dx).coerceIn(0, (width - params.width).coerceAtLeast(0))
+                    params.y = clampY(startY + dy, height, params.height)
+                    updatePosition(view, params)
                 }
-                MotionEvent.ACTION_UP -> {
-                    val tap = abs(event.rawX - downRawX) <= slop * 4 && abs(event.rawY - downRawY) <= slop * 4
-                    DebugLog.write(this, "edge handle up moved=$moved tap=$tap dx=${event.rawX - downRawX} dy=${event.rawY - downRawY}")
-                    if (moved && !tap) {
-                        snapToEdge(view, params, width, screen.first, screen.second)
-                    } else {
-                        DebugLog.write(this, "edge handle open panel")
-                        startService(Intent(this, FloatingPanelService::class.java))
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    tracking = false
+                    if (event.actionMasked == MotionEvent.ACTION_UP) {
+                        DebugLog.write(this, "edge handle up moved=$moved tap=${!moved} dx=${event.rawX - downRawX} dy=${event.rawY - downRawY}")
                     }
-                    true
+                    if (moved) {
+                        snapToEdge(view, params)
+                    } else if (event.actionMasked == MotionEvent.ACTION_UP) {
+                        DebugLog.write(this, "edge handle open panel")
+                        FloatingPanelService.open(this)
+                    }
                 }
-                MotionEvent.ACTION_CANCEL -> {
-                    if (moved) snapToEdge(view, params, width, screen.first, screen.second)
-                    true
-                }
-                else -> false
             }
+            true
         }
     }
 
-    private fun snapToEdge(view: View, params: WindowManager.LayoutParams, width: Int, screenWidth: Int, screenHeight: Int) {
-        val onRight = params.x + width / 2 >= screenWidth / 2
-        params.x = if (onRight) screenWidth - width else 0
+    private fun updatePosition(view: View, params: WindowManager.LayoutParams): Boolean =
+        try {
+            windowManager.updateViewLayout(view, params)
+            true
+        } catch (e: RuntimeException) {
+            DebugLog.write(this, "edge handle move failed: $e")
+            stopHandle()
+            false
+        }
+
+    private fun snapToEdge(view: View, params: WindowManager.LayoutParams) {
+        val (screenWidth, screenHeight) = screenSize()
+        val onRight = params.x + params.width / 2 >= screenWidth / 2
+        params.x = if (onRight) (screenWidth - params.width).coerceAtLeast(0) else 0
+        params.y = clampY(params.y, screenHeight, params.height)
         updateVisibleHandle(view, onRight, dp(widthDp(this)))
-        windowManager.updateViewLayout(view, params)
+        if (!updatePosition(view, params)) return
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
             .putBoolean(orientationKey(KEY_RIGHT), onRight)
             .putFloat(orientationKey(KEY_Y_FRACTION), params.y.toFloat() / screenHeight.coerceAtLeast(1))
@@ -249,8 +315,11 @@ class PanelHandleService : Service() {
         }
     }
 
-    private fun yMax(screenHeight: Int, handleHeight: Int): Int =
-        max(dp(72), screenHeight - handleHeight - dp(96))
+    private fun clampY(y: Int, screenHeight: Int, handleHeight: Int): Int {
+        val bottom = (screenHeight - handleHeight).coerceAtLeast(0)
+        val top = dp(72).coerceAtMost(bottom)
+        return y.coerceIn(top, max(top, bottom - dp(96)))
+    }
 
     private fun orientationKey(key: String): String =
         if (isLandscape()) {
@@ -272,6 +341,9 @@ class PanelHandleService : Service() {
 
     companion object {
         const val PREFS = "panel_handle"
+        private const val CHANNEL_ID = "edge_handle"
+        private const val NOTIFICATION_ID = 1
+        private const val RECOVERY_COOLDOWN_MS = 5_000L
         private const val DEFAULT_WIDTH_DP = 10
         private const val MIN_TOUCH_WIDTH_DP = 48
         private const val DEFAULT_LENGTH_DP = 96
@@ -285,11 +357,24 @@ class PanelHandleService : Service() {
             context.getSharedPreferences(PREFS, MODE_PRIVATE)
                 .getBoolean(KEY_ENABLED, false)
 
-        fun setEnabled(context: android.content.Context, enabled: Boolean) {
+        private fun canRun(context: Context) = isEnabled(context) && QuickActions.canDrawOverlays(context)
+
+        fun sync(context: Context) {
+            val intent = Intent(context, PanelHandleService::class.java)
+            try {
+                if (canRun(context)) context.startForegroundService(intent) else context.stopService(intent)
+            } catch (e: RuntimeException) {
+                DebugLog.write(context, "edge handle service failed: $e")
+                Toast.makeText(context, R.string.action_failed, Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        fun setEnabled(context: Context, enabled: Boolean) {
             context.getSharedPreferences(PREFS, MODE_PRIVATE)
                 .edit()
                 .putBoolean(KEY_ENABLED, enabled)
                 .apply()
+            sync(context)
         }
 
         fun widthDp(context: android.content.Context): Int =

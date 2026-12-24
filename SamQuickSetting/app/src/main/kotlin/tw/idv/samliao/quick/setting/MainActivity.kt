@@ -38,7 +38,7 @@ class MainActivity : Activity() {
         if (::storageView.isInitialized) storageView.text = QuickActions.storageInfo(this)
         if (::lockButton.isInitialized) updateLockButton()
         if (::debugLogButton.isInitialized) updateDebugLogButton()
-        ensureEdgeHandle()
+        PanelHandleService.sync(this)
     }
 
     private fun createContentView(): View {
@@ -249,13 +249,7 @@ class MainActivity : Activity() {
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.CAMERA), REQUEST_CAMERA)
         }
-        startService(Intent(this, FloatingPanelService::class.java))
-    }
-
-    private fun ensureEdgeHandle() {
-        if (PanelHandleService.isEnabled(this) && QuickActions.canDrawOverlays(this)) {
-            startService(Intent(this, PanelHandleService::class.java))
-        }
+        FloatingPanelService.open(this)
     }
 
     private fun refreshPanelItems() {

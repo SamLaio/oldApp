@@ -1,8 +1,10 @@
 package tw.idv.samliao.quick.setting
 
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.Drawable
@@ -23,11 +25,19 @@ import android.widget.TextView
 import android.widget.Toast
 import kotlin.math.abs
 import kotlin.math.max
-import kotlin.math.min
 
 class FloatingPanelService : Service() {
+    companion object {
+        fun open(context: Context) {
+            if (!QuickActions.canDrawOverlays(context)) return
+            runCatching { context.startService(Intent(context, FloatingPanelService::class.java)) }
+                .onFailure { Toast.makeText(context, R.string.action_failed, Toast.LENGTH_SHORT).show() }
+        }
+    }
+
     private lateinit var windowManager: WindowManager
     private var panelView: View? = null
+    private lateinit var panelLayout: PanelConfig.Layout
     private var actionLayerView: View? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -35,7 +45,6 @@ class FloatingPanelService : Service() {
     override fun onCreate() {
         super.onCreate()
         windowManager = getSystemService(WindowManager::class.java)
-        showPanel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -43,18 +52,34 @@ class FloatingPanelService : Service() {
         return START_STICKY
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (panelView != null) showPanel(panelLayout)
+    }
+
     override fun onDestroy() {
-        panelView?.let { windowManager.removeView(it) }
+        removePanel()
         super.onDestroy()
     }
 
-    private fun showPanel() {
-        panelView?.let { windowManager.removeView(it) }
+    private fun removePanel() {
+        panelView?.let { runCatching { windowManager.removeView(it) } }
+        panelView = null
+    }
+
+    private fun showPanel(current: PanelConfig.Layout? = null) {
+        removePanel()
+        if (!QuickActions.canDrawOverlays(this)) {
+            stopSelf()
+            return
+        }
 
         val background = PanelConfig.background(this)
-        val grid = PanelConfig.grid(this)
+        val layout = current ?: PanelConfig.loadLayout(this)
+        panelLayout = layout
+        val grid = layout.grid
         val locked = PanelConfig.isLocked(this)
-        DebugLog.write(this, "panel show items=${PanelConfig.items(this).size} grid=${grid.columns}x${grid.rows} locked=$locked")
+        DebugLog.write(this, "panel show items=${layout.items.size} grid=${grid.columns}x${grid.rows} locked=$locked")
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -64,6 +89,7 @@ class FloatingPanelService : Service() {
 
         val workspace = FrameLayout(this).apply {
             this.background = getDrawable(background.drawableRes)
+            minimumHeight = dp(8) * (grid.rows + 1) + dp(112) * grid.rows
         }
         val deleteTarget = deleteBall()
         val actionLayer = FrameLayout(this).apply {
@@ -74,37 +100,43 @@ class FloatingPanelService : Service() {
             })
         }
         actionLayerView = actionLayer
+        val container = FrameLayout(this).apply {
+            addView(ScrollView(this@FloatingPanelService).apply {
+                isFillViewport = true
+                addView(workspace, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT))
+            })
+            addView(actionLayer)
+        }
         if (isLandscape()) {
             root.orientation = LinearLayout.HORIZONTAL
-            root.addView(workspaceContainer(workspace), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
+            root.addView(container, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
                 rightMargin = dp(6)
             })
         } else {
-            root.addView(workspaceContainer(workspace), LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+            root.addView(container, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         }
 
-        val usedCells = mutableSetOf<Pair<Int, Int>>()
-        PanelConfig.items(this).forEachIndexed { index, item ->
-            val key = "$index:$item"
-            val view = createPanelItem(item) ?: return@forEachIndexed
-            val span = spanFor(item, grid)
-            val itemSize = itemSize(span, grid)
-            val savedPosition = PanelConfig.position(this, key) ?: defaultPosition(index, itemSize.first, itemSize.second, span)
-            val position = snapFreePosition(savedPosition.x, savedPosition.y, itemSize.first, itemSize.second, span = span, grid = grid, usedCells = usedCells)
-            usedCells += cellsFor(cellFor(position.x, position.y, grid = grid, span = span), span)
-            PanelConfig.savePosition(this, key, position.x, position.y)
-
-            workspace.addView(view, FrameLayout.LayoutParams(itemSize.first, itemSize.second).apply {
-                leftMargin = position.x
-                topMargin = position.y
-            })
-            if (!locked) makeMovable(workspace, view, key, index, actionLayer, deleteTarget)
+        val buttons = layout.items.mapIndexedNotNull { index, item ->
+            createPanelItem(item)?.let { index to it }
         }
-
-        workspace.addView(
-            actionLayer,
-            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
-        )
+        fun placeButtons() {
+            val metrics = gridMetrics(grid, workspace)
+            buttons.forEach { (index, button) ->
+                val cell = panelLayout.cells[index]
+                val span = PanelConfig.itemCellCount(layout.items[index], grid)
+                button.layoutParams = FrameLayout.LayoutParams(metrics.stepX * span - metrics.gap, metrics.stepY - metrics.gap).apply {
+                    leftMargin = metrics.gap + cell.column * metrics.stepX
+                    topMargin = metrics.gap + cell.row * metrics.stepY
+                }
+            }
+        }
+        buttons.forEach { (index, button) ->
+            workspace.addView(button, 1, 1)
+            if (!locked) makeMovable(workspace, button, index, actionLayer, deleteTarget, ::placeButtons)
+        }
+        workspace.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) placeButtons()
+        }
 
         val tools = LinearLayout(this).apply {
             orientation = if (isLandscape()) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
@@ -123,8 +155,12 @@ class FloatingPanelService : Service() {
             gravity = Gravity.CENTER
             dimAmount = 0.35f
         }
-        windowManager.addView(root, params)
-        panelView = root
+        runCatching { windowManager.addView(root, params) }
+            .onSuccess { panelView = root }
+            .onFailure {
+                DebugLog.write(this, "panel add failed: $it")
+                stopSelf()
+            }
     }
 
     private fun openSettings() {
@@ -396,11 +432,12 @@ class FloatingPanelService : Service() {
     private fun makeMovable(
         workspace: FrameLayout,
         view: View,
-        key: String,
         index: Int,
         actionLayer: View,
-        deleteTarget: View
+        deleteTarget: View,
+        placeButtons: () -> Unit
     ) {
+        val key = "$index:${panelLayout.items[index]}"
         var downRawX = 0f
         var downRawY = 0f
         var startX = 0
@@ -413,6 +450,10 @@ class FloatingPanelService : Service() {
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     if (isSliderControlTouch(target, event.x, event.y)) return@setOnTouchListener false
+                    val scroll = workspace.parent as ScrollView
+                    if (!scroll.canScrollVertically(-1) && !scroll.canScrollVertically(1)) {
+                        scroll.requestDisallowInterceptTouchEvent(true)
+                    }
                     downRawX = event.rawX
                     downRawY = event.rawY
                     startX = params.leftMargin
@@ -420,6 +461,8 @@ class FloatingPanelService : Service() {
                     moved = false
                     editMode = false
                     longPress = Runnable {
+                        if (!target.isAttachedToWindow) return@Runnable
+                        scroll.requestDisallowInterceptTouchEvent(true)
                         editMode = true
                         DebugLog.write(this, "drag edit key=$key")
                         actionLayer.visibility = View.VISIBLE
@@ -446,43 +489,33 @@ class FloatingPanelService : Service() {
                     actionLayer.visibility = View.GONE
                     if (editMode && isOver(deleteTarget, event.rawX, event.rawY)) {
                         DebugLog.write(this, "drag delete key=$key")
-                        PanelConfig.removeAt(this, index)
+                        PanelConfig.removeAt(this, panelLayout, index)
                         showPanel()
                     } else if (moved) {
-                        val grid = PanelConfig.grid(this)
-                        val movingSpan = spanFor(PanelConfig.items(this)[index], grid)
-                        val targetCell = cellFor(params.leftMargin, params.topMargin, workspace.width, workspace.height, grid, movingSpan)
-                        val targetCells = cellsFor(targetCell, movingSpan)
-                        val occupied = occupiedItemCells(index, workspace.width, workspace.height)
-                        val hitItems = occupied.filter { it.cells.any { cell -> cell in targetCells } }
-                        val snapped = positionForCell(targetCell, target.width, target.height, workspace.width, workspace.height, grid)
-                        if (hitItems.isNotEmpty()) {
-                            val oldCells = cellsFor(cellFor(startX, startY, workspace.width, workspace.height, grid, movingSpan), movingSpan)
-                            val used = occupied.flatMap { it.cells }.toMutableSet()
-                            used.removeAll(oldCells)
-                            used += targetCells
-                            hitItems.forEach { hitItem ->
-                                used.removeAll(hitItem.cells)
-                                val freeCell = nextFreeCell(hitItem.origin, grid, hitItem.span, used)
-                                val displaced = positionForCell(freeCell ?: hitItem.origin, hitItem.width, hitItem.height, workspace.width, workspace.height, grid)
-                                PanelConfig.savePosition(this, hitItem.key, displaced.x, displaced.y)
-                                used += cellsFor(freeCell ?: hitItem.origin, hitItem.span)
-                            }
-                        }
-                        params.leftMargin = snapped.x
-                        params.topMargin = snapped.y
+                        val grid = panelLayout.grid
+                        val metrics = gridMetrics(grid, workspace)
+                        val span = PanelConfig.itemCellCount(panelLayout.items[index], grid)
+                        val cell = PanelConfig.Cell(
+                            ((params.leftMargin - metrics.gap + metrics.stepX / 2) / metrics.stepX).coerceIn(0, grid.columns - span),
+                            ((params.topMargin - metrics.gap + metrics.stepY / 2) / metrics.stepY).coerceIn(0, grid.rows - 1)
+                        )
+                        panelLayout = PanelConfig.move(this, panelLayout, index, cell)
+                        placeButtons()
+                        DebugLog.write(this, "drag move key=$key cell=$cell")
+                    } else {
+                        params.leftMargin = startX
+                        params.topMargin = startY
                         target.layoutParams = params
-                        PanelConfig.savePosition(this, key, snapped.x, snapped.y)
-                        DebugLog.write(this, "drag move key=$key x=${snapped.x} y=${snapped.y} displaced=${hitItems.size}")
-                        if (hitItems.isNotEmpty()) showPanel()
-                    } else if (!editMode) {
-                        target.performClick()
+                        if (!editMode) target.performClick()
                     }
                     true
                 }
                 MotionEvent.ACTION_CANCEL -> {
                     target.removeCallbacks(longPress)
                     actionLayer.visibility = View.GONE
+                    params.leftMargin = startX
+                    params.topMargin = startY
+                    target.layoutParams = params
                     true
                 }
                 else -> false
@@ -523,144 +556,13 @@ class FloatingPanelService : Service() {
             rawY <= location[1] + view.height
     }
 
-    private fun defaultPosition(index: Int, width: Int, height: Int, span: Span): PanelConfig.Position {
-        val grid = PanelConfig.grid(this)
-        val x = dp(8) + index % grid.columns * (width + dp(8))
-        val y = dp(8) + index / grid.columns * (height + dp(8))
-        return snapPosition(min(x, panelWorkspaceWidth() - width), y, width, height, span = span, grid = grid)
-    }
-
-    private fun snapPosition(
-        x: Int,
-        y: Int,
-        width: Int,
-        height: Int,
-        workspaceWidth: Int = panelWorkspaceWidth(),
-        workspaceHeight: Int = panelWorkspaceHeight(),
-        span: Span = Span(1, 1),
-        grid: PanelConfig.Grid = PanelConfig.grid(this)
-    ): PanelConfig.Position {
-        return positionForCell(cellFor(x, y, workspaceWidth, workspaceHeight, grid, span), width, height, workspaceWidth, workspaceHeight, grid)
-    }
-
-    private fun snapFreePosition(
-        x: Int,
-        y: Int,
-        width: Int,
-        height: Int,
-        workspaceWidth: Int = panelWorkspaceWidth(),
-        workspaceHeight: Int = panelWorkspaceHeight(),
-        span: Span = Span(1, 1),
-        grid: PanelConfig.Grid = PanelConfig.grid(this),
-        usedCells: Set<Pair<Int, Int>>
-    ): PanelConfig.Position {
-        val target = cellFor(x, y, workspaceWidth, workspaceHeight, grid, span)
-        val targetCells = cellsFor(target, span)
-        val cell = if (targetCells.none { it in usedCells }) {
-            target
-        } else {
-            nextFreeCell(target, grid, span, usedCells) ?: target
-        }
-        return positionForCell(cell, width, height, workspaceWidth, workspaceHeight, grid)
-    }
-
-    private fun occupiedItemCells(
-        skipIndex: Int,
-        workspaceWidth: Int,
-        workspaceHeight: Int
-    ): List<ItemCell> {
-        val grid = PanelConfig.grid(this)
-        return PanelConfig.items(this).mapIndexedNotNull { index, item ->
-            if (index == skipIndex) return@mapIndexedNotNull null
-            val key = "$index:$item"
-            val span = spanFor(item, grid)
-            val size = itemSize(span, grid, workspaceWidth, workspaceHeight)
-            val position = PanelConfig.position(this, key) ?: defaultPosition(index, size.first, size.second, span)
-            val origin = cellFor(position.x, position.y, workspaceWidth, workspaceHeight, grid, span)
-            ItemCell(key, origin, span, size.first, size.second, cellsFor(origin, span))
-        }
-    }
-
-    private fun nextFreeCell(
-        origin: Pair<Int, Int>,
-        grid: PanelConfig.Grid,
-        span: Span,
-        usedCells: Set<Pair<Int, Int>>
-    ): Pair<Int, Int>? {
-        val origins = gridOrigins(grid, span)
-        val start = origins.indexOfFirst { it == origin }.takeIf { it >= 0 } ?: 0
-        return (origins.drop(start + 1) + origins.take(start))
-            .firstOrNull { candidate -> cellsFor(candidate, span).none { it in usedCells } }
-    }
-
-    private fun cellFor(
-        x: Int,
-        y: Int,
-        workspaceWidth: Int = panelWorkspaceWidth(),
-        workspaceHeight: Int = panelWorkspaceHeight(),
-        grid: PanelConfig.Grid = PanelConfig.grid(this),
-        span: Span = Span(1, 1)
-    ): Pair<Int, Int> {
-        val metrics = gridMetrics(grid, workspaceWidth, workspaceHeight)
-        val column = max(0, (x - metrics.edge + metrics.stepX / 2) / metrics.stepX)
-        val row = max(0, (y - metrics.edge + metrics.stepY / 2) / metrics.stepY)
-        return column.coerceAtMost(grid.columns - span.columns) to row.coerceAtMost(grid.rows - span.rows)
-    }
-
-    private fun positionForCell(
-        cell: Pair<Int, Int>,
-        width: Int,
-        height: Int,
-        workspaceWidth: Int,
-        workspaceHeight: Int,
-        grid: PanelConfig.Grid
-    ): PanelConfig.Position {
-        val metrics = gridMetrics(grid, workspaceWidth, workspaceHeight)
-        return PanelConfig.Position(
-            (metrics.edge + cell.first * metrics.stepX).coerceIn(0, max(0, workspaceWidth - width)),
-            (metrics.edge + cell.second * metrics.stepY).coerceIn(0, max(0, workspaceHeight - height))
-        )
-    }
-
-    private fun spanFor(item: String, grid: PanelConfig.Grid): Span {
-        val id = item.removePrefix(PanelConfig.PREFIX_SETTING)
-        return if (item.startsWith(PanelConfig.PREFIX_SETTING) && (id == "brightness" || id == "volume")) {
-            Span(grid.columns, 1)
-        } else {
-            Span(1, 1)
-        }
-    }
-
-    private fun cellsFor(origin: Pair<Int, Int>, span: Span): Set<Pair<Int, Int>> =
-        (origin.first until origin.first + span.columns).flatMap { column ->
-            (origin.second until origin.second + span.rows).map { row -> column to row }
-        }.toSet()
-
-    private fun gridOrigins(grid: PanelConfig.Grid, span: Span): List<Pair<Int, Int>> =
-        (0..(grid.rows - span.rows)).flatMap { row ->
-            (0..(grid.columns - span.columns)).map { column -> column to row }
-        }
-
-    private fun itemSize(
-        span: Span,
-        grid: PanelConfig.Grid,
-        workspaceWidth: Int = panelWorkspaceWidth(),
-        workspaceHeight: Int = panelWorkspaceHeight()
-    ): Pair<Int, Int> {
-        val metrics = gridMetrics(grid, workspaceWidth, workspaceHeight)
-        if (span.columns > 1) {
-            return (metrics.cellWidth * span.columns + metrics.gap * (span.columns - 1)) to metrics.cellHeight
-        }
-        return metrics.cellWidth to metrics.cellHeight
-    }
-
-    private fun gridMetrics(grid: PanelConfig.Grid, workspaceWidth: Int, workspaceHeight: Int): GridMetrics {
-        val edge = dp(8)
+    private fun gridMetrics(grid: PanelConfig.Grid, workspace: View): GridMetrics {
         val gap = dp(8)
-        val cellWidth = max(1, (workspaceWidth - edge * 2 - gap * (grid.columns - 1)) / grid.columns)
-        val rawCellHeight = max(1, (workspaceHeight - edge * 2 - gap * (grid.rows - 1)) / grid.rows)
-        val cellHeight = min(rawCellHeight, dp(132)).coerceAtLeast(dp(96))
-        return GridMetrics(edge, gap, cellWidth, cellHeight)
+        return GridMetrics(
+            gap,
+            max(gap + 1, (workspace.width - gap) / grid.columns),
+            max(gap + 1, (workspace.height - gap) / grid.rows)
+        )
     }
 
     private fun toolBackground() = GradientDrawable().apply {
@@ -704,45 +606,5 @@ class FloatingPanelService : Service() {
     private fun isLandscape(): Boolean =
         resources.displayMetrics.widthPixels > resources.displayMetrics.heightPixels
 
-    private fun panelWorkspaceWidth(): Int =
-        panelWidth() - dp(16) - if (isLandscape()) dp(102) else 0
-
-    private fun workspaceContainer(workspace: FrameLayout): View =
-        if (isLandscape()) {
-            ScrollView(this).apply {
-                isFillViewport = false
-                addView(workspace, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, panelWorkspaceHeight()))
-            }
-        } else {
-            workspace
-        }
-
-    private fun panelWorkspaceHeight(): Int {
-        if (!isLandscape()) return panelHeight() - dp(72)
-        val grid = PanelConfig.grid(this)
-        val edge = dp(8)
-        val gap = dp(8)
-        return edge * 2 + gap * (grid.rows - 1) + dp(96) * grid.rows
-    }
-
-    private data class Span(val columns: Int, val rows: Int)
-
-    private data class GridMetrics(
-        val edge: Int,
-        val gap: Int,
-        val cellWidth: Int,
-        val cellHeight: Int
-    ) {
-        val stepX: Int = cellWidth + gap
-        val stepY: Int = cellHeight + gap
-    }
-
-    private data class ItemCell(
-        val key: String,
-        val origin: Pair<Int, Int>,
-        val span: Span,
-        val width: Int,
-        val height: Int,
-        val cells: Set<Pair<Int, Int>>
-    )
+    private data class GridMetrics(val gap: Int, val stepX: Int, val stepY: Int)
 }
