@@ -13,12 +13,12 @@ class PanelLauncherActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val prefs = getSharedPreferences(prefsName, MODE_PRIVATE)
-        if (
-            checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED &&
-            !prefs.getBoolean(ssidPermissionAsked, false)
+        val locationPermissions = arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION)
+        if (!prefs.getBoolean(ssidPermissionAsked, false) &&
+            locationPermissions.none { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
         ) {
             prefs.edit().putBoolean(ssidPermissionAsked, true).apply()
-            requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION), ssidPermissionCode)
+            requestPermissions(locationPermissions, ssidPermissionCode)
             return
         }
         openPanel()

@@ -11,12 +11,15 @@ import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.IBinder
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -36,9 +39,14 @@ class FloatingPanelService : Service() {
     }
 
     private lateinit var windowManager: WindowManager
+    private var panelWindow: FrameLayout? = null
     private var panelView: View? = null
-    private lateinit var panelLayout: PanelConfig.Layout
-    private var actionLayerView: View? = null
+    private var panelScroll: ScrollView? = null
+    private var draft: PanelConfig.Draft? = null
+    private var dialogs: PanelEditDialogs? = null
+    private var monitor: PanelStateMonitor? = null
+    private val refreshers = mutableMapOf<String, MutableList<() -> Unit>>()
+    private var cancelDrag: (() -> Unit)? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -48,102 +56,169 @@ class FloatingPanelService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        showPanel()
-        return START_STICKY
+        if (draft == null || panelView == null || !QuickActions.canDrawOverlays(this)) showPanel()
+        return START_NOT_STICKY
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        if (panelView != null) showPanel(panelLayout)
+        if (panelView != null) showPanel()
     }
 
     override fun onDestroy() {
         removePanel()
+        draft = null
         super.onDestroy()
     }
 
-    private fun removePanel() {
-        panelView?.let { runCatching { windowManager.removeView(it) } }
-        panelView = null
+    private fun stopMonitor() {
+        runCatching { monitor?.stop() }.onFailure { DebugLog.write(this, "monitor stop failed: $it") }
+        monitor = null
     }
 
-    private fun showPanel(current: PanelConfig.Layout? = null) {
-        removePanel()
+    private fun removePanel() {
+        clearContent()
+        panelWindow?.let { runCatching { windowManager.removeView(it) } }
+        panelWindow = null
+    }
+
+    private fun clearContent() {
+        panelView = null
+        dialogs?.dismiss()
+        dialogs = null
+        stopMonitor()
+        refreshers.clear()
+        cancelDrag?.invoke()
+        panelScroll = null
+    }
+
+    private fun isCurrent(view: View) = panelView != null && view.isAttachedToWindow && view.rootView === panelWindow
+
+    private fun bind(id: String, preview: Boolean, update: () -> Unit) {
+        if (!preview) refreshers.getOrPut(id) { mutableListOf() }.add(update)
+        update()
+    }
+
+    private fun refresh(id: String) {
+        refreshers[id]?.forEach { it() }
+    }
+
+    private fun showPanel(keepScroll: Boolean = true) {
+        val previousScroll = if (keepScroll) panelScroll?.scrollY ?: 0 else 0
         if (!QuickActions.canDrawOverlays(this)) {
+            removePanel()
             stopSelf()
             return
         }
+        clearContent()
 
-        val background = PanelConfig.background(this)
-        val layout = current ?: PanelConfig.loadLayout(this)
-        panelLayout = layout
+        val edit = draft
+        val number = edit?.number ?: PanelConfig.activePanel(this)
+        val count = edit?.count ?: PanelConfig.panelCount(this)
+        val background = edit?.background ?: PanelConfig.background(this)
+        val layout = edit?.layout ?: PanelConfig.loadLayout(this)
         val grid = layout.grid
-        val locked = PanelConfig.isLocked(this)
-        DebugLog.write(this, "panel show items=${layout.items.size} grid=${grid.columns}x${grid.rows} locked=$locked")
+        DebugLog.write(this, "panel show $number/$count items=${layout.items.size} grid=${grid.columns}x${grid.rows} editing=${edit != null}")
 
+        val landscape = isLandscape()
         val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+            orientation = if (landscape) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+            isMotionEventSplittingEnabled = false
             setPadding(dp(8), dp(8), dp(8), dp(8))
-            setBackground(if (isLandscape()) getDrawable(background.drawableRes) else null)
+            if (landscape) setBackgroundResource(background.drawableRes)
         }
-
-        val workspace = FrameLayout(this).apply {
-            this.background = getDrawable(background.drawableRes)
-            minimumHeight = dp(8) * (grid.rows + 1) + dp(112) * grid.rows
-        }
-        val deleteTarget = deleteBall()
-        val actionLayer = FrameLayout(this).apply {
-            visibility = View.GONE
-            addView(deleteTarget, FrameLayout.LayoutParams(dp(72), dp(72), Gravity.RIGHT or Gravity.BOTTOM).apply {
-                rightMargin = dp(8)
-                bottomMargin = dp(8)
-            })
-        }
-        actionLayerView = actionLayer
-        val container = FrameLayout(this).apply {
-            addView(ScrollView(this@FloatingPanelService).apply {
-                isFillViewport = true
-                addView(workspace, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT))
-            })
-            addView(actionLayer)
-        }
-        if (isLandscape()) {
-            root.orientation = LinearLayout.HORIZONTAL
-            root.addView(container, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
-                rightMargin = dp(6)
-            })
-        } else {
-            root.addView(container, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-        }
-
-        val buttons = layout.items.mapIndexedNotNull { index, item ->
-            createPanelItem(item)?.let { index to it }
-        }
-        fun placeButtons() {
-            val metrics = gridMetrics(grid, workspace)
-            buttons.forEach { (index, button) ->
-                val cell = panelLayout.cells[index]
-                val span = PanelConfig.itemCellCount(layout.items[index], grid)
-                button.layoutParams = FrameLayout.LayoutParams(metrics.stepX * span - metrics.gap, metrics.stepY - metrics.gap).apply {
-                    leftMargin = metrics.gap + cell.column * metrics.stepX
-                    topMargin = metrics.gap + cell.row * metrics.stepY
+        if (edit != null) {
+            dialogs = PanelEditDialogs(this, edit) {
+                if (panelView === root && draft === edit) {
+                    showPanel(keepScroll = edit.number == number && edit.count == count)
                 }
             }
         }
-        buttons.forEach { (index, button) ->
-            workspace.addView(button, 1, 1)
-            if (!locked) makeMovable(workspace, button, index, actionLayer, deleteTarget, ::placeButtons)
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(body, if (landscape) {
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+        } else {
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        })
+
+        fun select(next: Int) {
+            if (panelView !== root || draft !== edit || next !in 1..count || next == number) return
+            if (edit == null) PanelConfig.selectPanel(this, next) else edit.select(next)
+            showPanel(keepScroll = false)
         }
-        workspace.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
-            if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) placeButtons()
+        if (edit != null) {
+            val header = LinearLayout(this)
+            header.addView(control("◀", "上一個面板", number > 1) { select(number - 1) }, dp(48), dp(48))
+            val title = "面板 $number / $count"
+            val center = control("$title ▼", "$title，管理選單") { dialogs?.manage() }
+            header.addView(center, LinearLayout.LayoutParams(0, dp(48), 1f).apply {
+                leftMargin = dp(4)
+                rightMargin = dp(4)
+            })
+            header.addView(control("▶", "下一個面板", number < count) { select(number + 1) }, dp(48), dp(48))
+            body.addView(header, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48)).apply {
+                bottomMargin = dp(6)
+            })
+        }
+
+        val swipeBlockers = mutableListOf<View>()
+        val deleteTarget = if (edit != null) deleteBall() else null
+        val scroll = createPage(layout, background, swipeBlockers, deleteTarget)
+        val area = PanelPager(scroll, swipeBlockers, number, count, preview = { next ->
+            val (page, style) = edit?.page(next) ?: PanelConfig.page(this, next)
+            createPage(page, style)
+        }, select = ::select).apply { setBackgroundColor(background.panelColor) }
+        body.addView(area, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        val showDots = edit == null && count > 1
+        if (showDots) {
+            body.addView(pageDots(number, count, ::select), LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(18)
+            ).apply { gravity = Gravity.CENTER_HORIZONTAL })
         }
 
         val tools = LinearLayout(this).apply {
-            orientation = if (isLandscape()) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
-            addView(toolButton(getString(R.string.settings_panel), "", action = ::openSettings), toolButtonParams(first = true))
-            addView(toolButton(getString(R.string.close_panel), "", action = ::stopSelf), toolButtonParams(first = false))
+            orientation = if (landscape) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
         }
-        root.addView(tools, toolPanelParams())
+        fun addTool(button: View) {
+            val gap = if (tools.childCount == 0) 0 else dp(4)
+            tools.addView(button, if (landscape) {
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = gap }
+            } else {
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply { leftMargin = gap }
+            })
+        }
+        if (edit == null) {
+            addTool(control("編輯面板") {
+                draft = PanelConfig.beginEdit(this)
+                showPanel()
+            })
+            addTool(control(getString(R.string.settings_panel), action = ::openSettings))
+            addTool(control(getString(R.string.close_panel), action = ::stopSelf))
+        } else {
+            addTool(control("＋", "新增面板") {
+                edit.addPanel()
+                showPanel(keepScroll = false)
+            })
+            addTool(control("－", "刪除目前面板", count > 1) { dialogs?.confirmDelete() })
+            addTool(control("取消") {
+                draft = null
+                showPanel(keepScroll = false)
+            })
+            addTool(control("完成") {
+                if (edit.save(this)) {
+                    draft = null
+                    showPanel()
+                } else {
+                    Toast.makeText(this, "儲存失敗，已保留編輯內容。", Toast.LENGTH_SHORT).show()
+                }
+            })
+        }
+        val toolLayer = FrameLayout(this)
+        toolLayer.addView(tools)
+        if (deleteTarget != null) {
+            toolLayer.addView(deleteTarget, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER))
+        }
+        root.addView(toolLayer, toolPanelParams(showDots))
 
         val params = WindowManager.LayoutParams(
             panelWidth(),
@@ -155,12 +230,136 @@ class FloatingPanelService : Service() {
             gravity = Gravity.CENTER
             dimAmount = 0.35f
         }
-        runCatching { windowManager.addView(root, params) }
-            .onSuccess { panelView = root }
+        // 切頁時保留同一個懸浮視窗，避免舊視窗退場時露出底下的 App。
+        runCatching {
+            val window = panelWindow
+            if (window == null) {
+                val host = FrameLayout(this).apply { addView(root) }
+                windowManager.addView(host, params)
+                panelWindow = host
+            } else {
+                window.removeAllViews()
+                window.addView(root)
+                if (window.layoutParams.width != params.width || window.layoutParams.height != params.height) {
+                    windowManager.updateViewLayout(window, params)
+                }
+            }
+        }
+            .onSuccess {
+                panelView = root
+                panelScroll = scroll
+                if (previousScroll > 0) scroll.post { if (panelView === root) scroll.scrollTo(0, previousScroll) }
+                if (edit != null) return@onSuccess
+                monitor = PanelStateMonitor(this) { id ->
+                    mainExecutor.execute { if (panelView === root) refresh(id) }
+                }
+                runCatching { monitor?.start() }.onFailure {
+                    DebugLog.write(this, "monitor start failed: $it")
+                    stopMonitor()
+                }
+            }
             .onFailure {
                 DebugLog.write(this, "panel add failed: $it")
+                removePanel()
                 stopSelf()
             }
+    }
+
+    private fun pageDots(number: Int, count: Int, select: (Int) -> Unit): View {
+        val dots = LinearLayout(this)
+        val shown = minOf(count, 7)
+        val first = (number - shown / 2).coerceIn(1, count - shown + 1)
+        repeat(shown) { offset ->
+            val page = first + offset
+            val dot = ImageButton(this).apply {
+                background = null
+                setPadding(0, 0, 0, 0)
+                scaleType = ImageView.ScaleType.CENTER
+                setImageDrawable(GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setSize(dp(8), dp(8))
+                    setStroke(dp(1).coerceAtLeast(1), Color.WHITE)
+                    setColor(if (page == number) Color.WHITE else Color.TRANSPARENT)
+                })
+                contentDescription = "面板 $page，共 $count 個面板"
+                isSelected = page == number
+                setOnClickListener { select(page) }
+            }
+            dots.addView(dot, LinearLayout.LayoutParams(dp(24), LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+        }
+        return dots
+    }
+
+    private fun createPage(
+        layout: PanelConfig.Layout,
+        style: PanelConfig.Background,
+        swipeBlockers: MutableList<View>? = null,
+        deleteTarget: View? = null
+    ): ScrollView {
+        val preview = swipeBlockers == null
+        val edit = draft
+        val grid = layout.grid
+        val buttons = mutableListOf<Triple<View, PanelConfig.Cell, Int>>()
+        val workspace = FrameLayout(this).apply {
+            setBackgroundResource(style.drawableRes)
+            minimumHeight = dp(8) * (grid.rows + 1) + dp(112) * grid.rows
+            // 滿格或整列滑桿時，右側仍可起手捲動。
+            if (edit != null) setPadding(0, 0, dp(24), 0)
+        }
+        val scroll = object : ScrollView(this@FloatingPanelService) {
+            private var metrics: GridMetrics? = null
+
+            // 在子項目第一次量測前就排好格位，預覽及切頁都不必等下一幀。
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val next = gridMetrics(grid, MeasureSpec.getSize(widthMeasureSpec) - workspace.paddingRight,
+                    max(workspace.minimumHeight, MeasureSpec.getSize(heightMeasureSpec)))
+                if (metrics != next) {
+                    metrics = next
+                    buttons.forEach { (button, cell, span) ->
+                        (button.layoutParams as FrameLayout.LayoutParams).apply {
+                            width = next.stepX * span - next.gap
+                            height = next.stepY - next.gap
+                            leftMargin = next.gap + cell.column * next.stepX
+                            topMargin = next.gap + cell.row * next.stepY
+                        }
+                    }
+                }
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+        }.apply {
+            isFillViewport = true
+            if (preview) {
+                isFocusable = false
+                descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+            }
+            addView(workspace, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT))
+        }
+        val occupied = mutableSetOf<PanelConfig.Cell>()
+        layout.items.forEachIndexed { index, item ->
+            val button = createPanelItem(item, preview) ?: return@forEachIndexed
+            val cell = layout.cells[index]
+            val span = PanelConfig.itemCellCount(item, grid)
+            buttons.add(Triple(button, cell, span))
+            if (edit != null || span > 1) swipeBlockers?.add(button)
+            if (edit != null) {
+                repeat(span) { occupied.add(PanelConfig.Cell(cell.column + it, cell.row)) }
+                if (deleteTarget != null) makeMovable(workspace, button, index, deleteTarget, edit, grid, span)
+            }
+        }
+        if (edit != null) {
+            for (row in 0 until grid.rows) {
+                for (column in 0 until grid.columns) {
+                    val cell = PanelConfig.Cell(column, row)
+                    if (cell in occupied) continue
+                    val add = if (preview) control("＋") else {
+                        control("＋", "第 ${row + 1} 列第 ${column + 1} 欄新增按鈕") { dialogs?.add(cell) }
+                    }
+                    buttons.add(Triple(add, cell, 1))
+                }
+            }
+        }
+        buttons.forEach { (button) -> workspace.addView(button) }
+        return scroll
     }
 
     private fun openSettings() {
@@ -169,259 +368,293 @@ class FloatingPanelService : Service() {
         stopSelf()
     }
 
-    private fun createPanelItem(item: String): View? =
+    private fun createPanelItem(item: String, preview: Boolean): View? =
         when {
             item.startsWith(PanelConfig.PREFIX_SETTING) -> {
                 val id = item.removePrefix(PanelConfig.PREFIX_SETTING)
                 if (id == "brightness" || id == "volume") {
-                    val isVolume = id == "volume"
-                    sliderToolButton(
-                        PanelConfig.settingLabel(this, id),
-                        QuickActions.panelStatus(this, id),
-                        if (isVolume) R.drawable.ic_volume_control else QuickActions.panelIcon(this, id),
-                        QuickActions.panelColor(this, id),
-                        if (isVolume) QuickActions.volumeIndex(this) else QuickActions.brightnessPercent(this),
-                        if (isVolume) QuickActions.volumeMax(this) else 100,
-                        showAccentLine = id == "brightness",
-                        progressText = { value ->
-                            if (isVolume) "${QuickActions.volumePercent(this, value)}%" else "$value%"
-                        },
-                        currentProgress = {
-                            if (isVolume) QuickActions.volumeIndex(this) else QuickActions.brightnessPercent(this)
-                        },
-                        onProgress = { value ->
-                            if (isVolume) {
-                                QuickActions.setVolumeIndex(this, value)
-                            } else {
-                                QuickActions.setBrightnessPercent(this, value)
-                                value
+                    sliderToolButton(id, preview)
+                } else {
+                    toolButton(PanelConfig.settingLabel(this, id), preview, id) {
+                        when (id) {
+                            "mixer", "screen_light", "ringer", "timeout", "battery" -> {
+                                PanelTools.open(this, id)
+                                stopSelf()
+                            }
+                            "wifi", "bluetooth", "location", "hotspot", "nfc" ->
+                                if (QuickActions.openSystemSetting(this, id)) stopSelf() else actionFailed()
+                            else -> {
+                                if (!QuickActions.run(this, id)) actionFailed()
+                                refresh(id)
                             }
                         }
-                    )
-                } else {
-                    val lineOnly = isLineOnlySwitch(id)
-                    val showLine = lineOnly || id == "wifi" || id == "battery"
-                    toolButton(
-                        PanelConfig.settingLabel(this, id),
-                        if (lineOnly) "" else QuickActions.panelStatus(this, id),
-                        QuickActions.panelIcon(this, id),
-                        QuickActions.panelColor(this, id),
-                        showAccentLine = showLine
-                    ) {
-                        if (!QuickActions.run(this, id)) {
-                            Toast.makeText(this, R.string.action_failed, Toast.LENGTH_SHORT).show()
-                            return@toolButton
-                        }
-                        showPanel()
                     }
                 }
             }
             item.startsWith(PanelConfig.PREFIX_APP) -> {
                 val packageName = item.removePrefix(PanelConfig.PREFIX_APP)
-                toolButton("", PanelConfig.appLabel(this, packageName), R.drawable.ic_apps, iconDrawable = appIcon(packageName)) {
-                    if (QuickActions.launchApp(this, packageName)) {
-                        stopSelf()
-                    } else {
-                        Toast.makeText(this, R.string.action_failed, Toast.LENGTH_SHORT).show()
-                    }
+                toolButton(PanelConfig.appLabel(this, packageName), preview, packageName = packageName) {
+                    if (QuickActions.launchApp(this, packageName)) stopSelf() else actionFailed()
                 }
             }
             else -> null
         }
 
+    private fun actionFailed() {
+        Toast.makeText(this, R.string.action_failed, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun View.consumeLongPress() {
+        isHapticFeedbackEnabled = false
+        setOnLongClickListener { true }
+    }
+
+    private fun control(
+        label: String,
+        description: String = label,
+        enabled: Boolean = true,
+        action: (() -> Unit)? = null
+    ) = Button(this).apply {
+        // 讓拖曳中的項目能蓋過空格的新增按鈕。
+        stateListAnimator = null
+        elevation = 0f
+        text = label
+        textSize = if (label.length == 1) 22f else 16f
+        contentDescription = description
+        setTextColor(Color.WHITE)
+        background = toolBackground()
+        setPadding(dp(2), 0, dp(2), 0)
+        isEnabled = enabled
+        alpha = if (enabled) 1f else 0.4f
+        isClickable = action != null
+        isFocusable = action != null
+        if (draft == null && action != null) consumeLongPress()
+        if (action != null) setOnClickListener {
+            if (enabled && isCurrent(it) && cancelDrag == null) action()
+        }
+    }
+
+    private fun baseToolButton() = object : LinearLayout(this@FloatingPanelService) {
+        override fun onInterceptTouchEvent(event: MotionEvent) = draft != null || super.onInterceptTouchEvent(event)
+    }.apply {
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.CENTER
+        clipChildren = false
+        clipToPadding = false
+        setPadding(dp(8), dp(6), dp(8), dp(6))
+        background = toolBackground()
+    }
+
     private fun toolButton(
         title: String,
-        status: String,
-        iconRes: Int = 0,
-        accentColor: Int = 0xFF8EA2AD.toInt(),
-        iconDrawable: Drawable? = null,
-        showAccentLine: Boolean = false,
+        preview: Boolean,
+        id: String? = null,
+        packageName: String? = null,
         action: () -> Unit
-    ): LinearLayout =
-        baseToolButton(title, status, iconRes, accentColor, iconDrawable, showAccentLine = showAccentLine, action = action)
-
-    private fun sliderToolButton(
-        title: String,
-        status: String,
-        iconRes: Int,
-        accentColor: Int,
-        progress: Int,
-        maxProgress: Int,
-        showAccentLine: Boolean,
-        progressText: (Int) -> String,
-        currentProgress: () -> Int,
-        onProgress: (Int) -> Int
-    ): LinearLayout =
-        baseToolButton(title, status, iconRes, accentColor, null, textBesideIcon = true, showAccentLine = showAccentLine, clickable = false).apply {
-            val statusText = firstTextView(this)
-            setPadding(dp(14), dp(8), dp(14), dp(8))
-            addView(SeekBar(this@FloatingPanelService).apply {
-                max = maxProgress
-                minHeight = dp(48)
-                setPadding(0, dp(4), 0, 0)
-                this.progress = progress.coerceIn(0, maxProgress)
-                progressTintList = ColorStateList.valueOf(0xFFD7F57A.toInt())
-                progressBackgroundTintList = ColorStateList.valueOf(0x668EA2AD.toInt())
-                thumbTintList = ColorStateList.valueOf(0xFFD7F57A.toInt())
-                splitTrack = false
-                var lastApplied = progress.coerceIn(0, maxProgress)
-                setOnTouchListener { seek, event ->
-                    seek.parent?.requestDisallowInterceptTouchEvent(true)
-                    if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-                        actionLayerView?.visibility = View.GONE
-                        lastApplied = currentProgress().coerceIn(0, max)
-                        this.progress = lastApplied
-                        statusText?.text = progressText(lastApplied)
-                        DebugLog.write(this@FloatingPanelService, "slider start title=$title progress=${this.progress}")
-                    }
-                    false
-                }
-                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                    override fun onProgressChanged(seekBar: SeekBar?, value: Int, fromUser: Boolean) {
-                        if (fromUser) {
-                            onProgress(value)
-                            lastApplied = value
-                            statusText?.text = progressText(lastApplied)
-                        }
-                    }
-
-                    override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
-
-                    override fun onStopTrackingTouch(seekBar: SeekBar?) {
-                        val progressValue = seekBar?.progress ?: progress
-                        lastApplied = progressValue
-                        statusText?.text = progressText(lastApplied)
-                        DebugLog.write(this@FloatingPanelService, "slider stop title=$title applied=$lastApplied progress=${seekBar?.progress}")
-                    }
-                })
-            }, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ))
+    ): LinearLayout {
+        val button = baseToolButton()
+        button.contentDescription = title
+        if (!preview && draft == null) {
+            button.consumeLongPress()
+            button.setOnClickListener {
+                if (!isCurrent(it)) return@setOnClickListener
+                DebugLog.write(this, "button click title=$title")
+                action()
+            }
         }
 
-    private fun firstTextView(view: View): TextView? {
-        if (view is TextView) return view
-        if (view !is ViewGroup) return null
-        for (i in 0 until view.childCount) {
-            firstTextView(view.getChildAt(i))?.let { return it }
-        }
-        return null
-    }
-
-    private fun baseToolButton(
-        title: String,
-        status: String,
-        iconRes: Int,
-        accentColor: Int,
-        iconDrawable: Drawable?,
-        textBesideIcon: Boolean = false,
-        showAccentLine: Boolean = false,
-        clickable: Boolean = true,
-        action: () -> Unit = {}
-    ): LinearLayout =
-        LinearLayout(this).apply {
-            val hasIcon = iconDrawable != null || iconRes != 0
-            val displayText = if (status.isNotBlank() || hasIcon) status else title
+        val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            clipChildren = false
-            clipToPadding = false
-            setPadding(dp(8), dp(6), dp(8), dp(6))
-            background = toolBackground()
-            contentDescription = listOf(title, status).filter { it.isNotBlank() }.joinToString(" ")
-            isClickable = clickable
-            if (hasIcon && textBesideIcon) {
-                addView(LinearLayout(this@FloatingPanelService).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    addIcon(iconRes, iconDrawable, dp(38), dp(38))
-                    addStatusText(displayText, 20f, width = 0, weight = 1f)
-                }, LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ))
-            } else if (hasIcon) {
-                addView(LinearLayout(this@FloatingPanelService).apply {
-                    orientation = LinearLayout.VERTICAL
-                    gravity = Gravity.CENTER
-                    addIcon(iconRes, iconDrawable, dp(36), dp(36), rightMargin = 0, bottomMargin = dp(5))
-                    if (displayText.isNotBlank()) {
-                        addStatusText(displayText, 16f)
-                    }
-                }, LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    0,
-                    1f
-                ))
-            } else {
-                addStatusText(displayText, 18f, weight = 1f)
-            }
-            if (showAccentLine) {
-                addView(View(this@FloatingPanelService).apply {
-                    setBackgroundColor(accentColor)
-                }, LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    dp(5)
-                ).apply {
-                    topMargin = dp(5)
-                })
-            }
-            if (clickable) {
-                setOnClickListener {
-                    DebugLog.write(this@FloatingPanelService, "button click title=$title status=$status")
-                    action()
+        }
+        button.addView(content, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        val icon = content.addIcon(dp(36), bottomMargin = dp(5))
+        val status = content.addStatusText(title, 16f)
+        if (id != null) {
+            val line = button.addAccentLine()
+            bind(id, preview) {
+                val value = QuickActions.panelStatus(this, id)
+                val showLine = QuickActions.showPanelLine(this, id) || (id == "torch" && value.startsWith("剩 "))
+                icon.setImageResource(QuickActions.panelIcon(this, id))
+                status.text = when {
+                    id == "mixer" && value == "分項音量" -> "分項\n音量"
+                    id == "torch" && value == "無法使用" -> "無法\n使用"
+                    else -> value
                 }
+                status.visibility = if (value.isBlank() || (showLine && isLineOnlySwitch(id, value))) View.GONE else View.VISIBLE
+                line.visibility = if (showLine) View.VISIBLE else View.GONE
+                if (showLine) line.setBackgroundColor(QuickActions.panelColor(this, id))
+                button.contentDescription = "$title $value".trim()
+            }
+        } else if (packageName != null) {
+            icon.setImageDrawable(appIcon(packageName) ?: getDrawable(R.drawable.ic_apps))
+        }
+        return button
+    }
+
+    private fun sliderToolButton(id: String, preview: Boolean): LinearLayout {
+        val title = PanelConfig.settingLabel(this, id)
+        val isVolume = id == "volume"
+        val button = baseToolButton().apply { setPadding(dp(14), dp(3), dp(14), dp(3)) }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        button.addView(header, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48)))
+        val icon = header.addIcon(dp(48), rightMargin = dp(8)).apply { setPadding(dp(5), dp(5), dp(5), dp(5)) }
+        val status = header.addStatusText("", 20f, width = 0, weight = 1f)
+        val line = if (isVolume) null else button.addAccentLine()
+        val slider = SeekBar(this).apply {
+            setPadding(0, dp(4), 0, 0)
+            progressTintList = ColorStateList.valueOf(0xFFD7F57A.toInt())
+            progressBackgroundTintList = ColorStateList.valueOf(0x668EA2AD.toInt())
+            thumbTintList = ColorStateList.valueOf(0xFFD7F57A.toInt())
+            splitTrack = false
+        }
+        button.addView(slider, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48)))
+
+        var tracking = false
+        var pendingBrightness: Int? = null
+        fun display(value: Int) {
+            slider.progress = value
+            val percent = if (isVolume) QuickActions.volumePercent(this, value) else value
+            val mode = if (isVolume) "" else if (slider.isEnabled) "手動 " else "自動 "
+            status.text = "$mode$percent%"
+            slider.contentDescription = "$title ${status.text}"
+        }
+
+        bind(id, preview) {
+            if (tracking) return@bind
+            if (isVolume) {
+                icon.setImageResource(R.drawable.ic_volume_control)
+                slider.max = QuickActions.volumeMax(this)
+                display(QuickActions.volumeIndex(this))
+            } else {
+                val auto = QuickActions.isAutoBrightness(this)
+                slider.isEnabled = !auto
+                icon.contentDescription = if (auto) "切換為手動亮度" else "切換為自動亮度"
+                icon.setImageResource(QuickActions.panelIcon(this, id))
+                line?.setBackgroundColor(QuickActions.panelColor(this, id))
+                display(QuickActions.brightnessPercent(this))
+            }
+        }
+        if (draft != null) {
+            button.contentDescription = title
+            slider.isEnabled = false
+            slider.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            icon.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            return button
+        }
+        if (preview) return button
+        if (!isVolume) {
+            icon.setOnClickListener {
+                if (tracking || !isCurrent(it)) return@setOnClickListener
+                if (!runCatching { QuickActions.toggleAutoBrightness(this) }.getOrDefault(false)) actionFailed()
+                refresh(id)
             }
         }
 
-    private fun LinearLayout.addIcon(
-        iconRes: Int,
-        iconDrawable: Drawable?,
-        width: Int,
-        height: Int,
-        rightMargin: Int = dp(8),
-        bottomMargin: Int = 0
-    ) {
-        addView(ImageView(this@FloatingPanelService).apply {
-            if (iconDrawable != null) {
-                setImageDrawable(iconDrawable)
-            } else {
-                setImageResource(iconRes)
+        fun commitBrightness(value: Int) {
+            if (!QuickActions.isAutoBrightness(this) &&
+                !runCatching { QuickActions.setBrightnessPercent(this, value) }.getOrDefault(false)
+            ) actionFailed()
+        }
+
+        slider.setOnTouchListener { seek, event ->
+            if (!isCurrent(seek)) return@setOnTouchListener true
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    refresh(id)
+                    if (!seek.isEnabled) return@setOnTouchListener false
+                    seek.parent?.requestDisallowInterceptTouchEvent(true)
+                    tracking = true
+                    DebugLog.write(this, "slider start title=$title progress=${slider.progress}")
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    pendingBrightness = null
+                    tracking = false
+                    refresh(id)
+                }
             }
-            alpha = 0.9f
-        }, LinearLayout.LayoutParams(width, height).apply {
-            this.rightMargin = rightMargin
-            this.bottomMargin = bottomMargin
+            false
+        }
+        slider.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar, value: Int, fromUser: Boolean) {
+                if (!fromUser || !isCurrent(seekBar)) return
+                val service = this@FloatingPanelService
+                if (isVolume) {
+                    val actual = runCatching { QuickActions.setVolumeIndex(service, value) }.getOrElse {
+                        actionFailed()
+                        QuickActions.volumeIndex(service)
+                    }
+                    display(actual)
+                    if (!tracking) refresh(id)
+                } else if (tracking) {
+                    pendingBrightness = value
+                    display(value)
+                } else {
+                    // 無障礙操作與方向鍵沒有觸控放開事件。
+                    commitBrightness(value)
+                    refresh(id)
+                }
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar) = Unit
+
+            override fun onStopTrackingTouch(seekBar: SeekBar) {
+                if (!tracking || !isCurrent(seekBar)) return
+                pendingBrightness?.let { commitBrightness(it) }
+                pendingBrightness = null
+                tracking = false
+                refresh(id)
+                DebugLog.write(this@FloatingPanelService, "slider stop title=$title progress=${seekBar.progress}")
+            }
+        })
+        return button
+    }
+
+    private fun LinearLayout.addAccentLine() = View(context).also {
+        addView(it, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(5)).apply {
+            topMargin = dp(5)
         })
     }
+
+    private fun LinearLayout.addIcon(size: Int, rightMargin: Int = 0, bottomMargin: Int = 0) =
+        ImageView(context).also {
+            it.alpha = 0.9f
+            addView(it, LinearLayout.LayoutParams(size, size).apply {
+                this.rightMargin = rightMargin
+                this.bottomMargin = bottomMargin
+            })
+        }
 
     private fun LinearLayout.addStatusText(
         textValue: String,
         size: Float,
         width: Int = LinearLayout.LayoutParams.MATCH_PARENT,
         weight: Float = 0f
-    ) {
-        addView(TextView(this@FloatingPanelService).apply {
-            text = textValue
-            textSize = size
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            maxLines = 2
-        }, LinearLayout.LayoutParams(
-            width,
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-            weight
-        ))
+    ) = TextView(context).apply {
+        text = textValue
+        textSize = size
+        setTextColor(Color.WHITE)
+        gravity = Gravity.CENTER
+        maxLines = 2
+    }.also {
+        addView(it, LinearLayout.LayoutParams(width, LinearLayout.LayoutParams.WRAP_CONTENT, weight))
     }
 
-    private fun isLineOnlySwitch(id: String): Boolean =
-        id == "rotation" || id == "sync" || id == "torch" || id == "bluetooth" || id == "location" || id == "hotspot" || id == "nfc"
+    private fun isLineOnlySwitch(id: String, value: String): Boolean = when (id) {
+        "torch" -> value == "開" || value == "關"
+        "rotation", "sync", "bluetooth", "location", "hotspot", "nfc" -> true
+        else -> false
+    }
 
     private fun deleteBall(): ImageView =
         ImageView(this).apply {
+            visibility = View.INVISIBLE
+            contentDescription = "拖到這裡刪除按鈕"
             setImageResource(R.drawable.ic_trash)
-            setPadding(dp(18), dp(18), dp(18), dp(18))
+            setPadding(dp(12), dp(12), dp(12), dp(12))
             background = deleteBallBackground()
             alpha = 0.92f
         }
@@ -433,89 +666,121 @@ class FloatingPanelService : Service() {
         workspace: FrameLayout,
         view: View,
         index: Int,
-        actionLayer: View,
         deleteTarget: View,
-        placeButtons: () -> Unit
+        edit: PanelConfig.Draft,
+        grid: PanelConfig.Grid,
+        span: Int
     ) {
-        val key = "$index:${panelLayout.items[index]}"
+        val slop = ViewConfiguration.get(this).scaledTouchSlop
         var downRawX = 0f
         var downRawY = 0f
+        val scroll = workspace.parent as ScrollView
+        val location = IntArray(2)
         var startX = 0
         var startY = 0
+        var startScrollY = 0
+        var rawX = 0f
+        var rawY = 0f
         var moved = false
-        var editMode = false
-        var longPress = Runnable {}
+        var overDelete = false
+
+        fun position() {
+            val params = view.layoutParams as FrameLayout.LayoutParams
+            val dx = (rawX - downRawX).toInt()
+            val dy = (rawY - downRawY).toInt() + scroll.scrollY - startScrollY
+            params.leftMargin = (startX + dx).coerceIn(0, max(0, workspace.width - workspace.paddingRight - view.width))
+            params.topMargin = (startY + dy).coerceIn(0, max(0, workspace.height - view.height))
+            view.layoutParams = params
+        }
+
+        val autoScroll = object : Runnable {
+            override fun run() {
+                if (!moved || overDelete || !isCurrent(view)) return
+                scroll.getLocationOnScreen(location)
+                val y = rawY - location[1]
+                val edge = minOf(dp(48), scroll.height / 3)
+                val step = when {
+                    y < edge -> -dp(6)
+                    y > scroll.height - edge -> dp(6)
+                    else -> return
+                }
+                val before = scroll.scrollY
+                scroll.scrollBy(0, step)
+                if (scroll.scrollY != before) {
+                    position()
+                    view.postOnAnimation(this)
+                }
+            }
+        }
+
+        val finishDrag = {
+            view.removeCallbacks(autoScroll)
+            deleteTarget.visibility = View.INVISIBLE
+            scroll.requestDisallowInterceptTouchEvent(false)
+            cancelDrag = null
+        }
+
         view.setOnTouchListener { target, event ->
+            if (!isCurrent(target) || draft !== edit) return@setOnTouchListener true
+            if (event.actionMasked != MotionEvent.ACTION_DOWN && cancelDrag !== finishDrag) return@setOnTouchListener true
             val params = target.layoutParams as FrameLayout.LayoutParams
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    if (isSliderControlTouch(target, event.x, event.y)) return@setOnTouchListener false
-                    val scroll = workspace.parent as ScrollView
-                    if (!scroll.canScrollVertically(-1) && !scroll.canScrollVertically(1)) {
-                        scroll.requestDisallowInterceptTouchEvent(true)
-                    }
+                    if (cancelDrag != null) return@setOnTouchListener true
+                    scroll.requestDisallowInterceptTouchEvent(true)
                     downRawX = event.rawX
                     downRawY = event.rawY
                     startX = params.leftMargin
                     startY = params.topMargin
+                    startScrollY = scroll.scrollY
                     moved = false
-                    editMode = false
-                    longPress = Runnable {
-                        if (!target.isAttachedToWindow) return@Runnable
-                        scroll.requestDisallowInterceptTouchEvent(true)
-                        editMode = true
-                        DebugLog.write(this, "drag edit key=$key")
-                        actionLayer.visibility = View.VISIBLE
-                        actionLayer.bringToFront()
-                    }
-                    target.postDelayed(longPress, ViewConfiguration.getLongPressTimeout().toLong())
-                    target.bringToFront()
+                    overDelete = false
+                    cancelDrag = finishDrag
                     true
                 }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = (event.rawX - downRawX).toInt()
-                    val dy = (event.rawY - downRawY).toInt()
-                    if (abs(dx) > dp(4) || abs(dy) > dp(4)) {
+                MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP -> {
+                    rawX = event.rawX
+                    rawY = event.rawY
+                    if (!moved && event.actionMasked == MotionEvent.ACTION_MOVE &&
+                        (abs(rawX - downRawX) > slop || abs(rawY - downRawY) > slop)
+                    ) {
                         moved = true
-                        target.removeCallbacks(longPress)
+                        target.bringToFront()
+                        deleteTarget.visibility = View.VISIBLE
+                        target.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                     }
-                    params.leftMargin = (startX + dx).coerceIn(0, max(0, workspace.width - target.width))
-                    params.topMargin = (startY + dy).coerceIn(0, max(0, workspace.height - target.height))
-                    target.layoutParams = params
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    target.removeCallbacks(longPress)
-                    actionLayer.visibility = View.GONE
-                    if (editMode && isOver(deleteTarget, event.rawX, event.rawY)) {
-                        DebugLog.write(this, "drag delete key=$key")
-                        PanelConfig.removeAt(this, panelLayout, index)
-                        showPanel()
-                    } else if (moved) {
-                        val grid = panelLayout.grid
-                        val metrics = gridMetrics(grid, workspace)
-                        val span = PanelConfig.itemCellCount(panelLayout.items[index], grid)
+                    if (moved) {
+                        val inside = isOver(deleteTarget, rawX, rawY)
+                        if (inside && !overDelete) target.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                        overDelete = inside
+                        position()
+                        target.removeCallbacks(autoScroll)
+                        if (event.actionMasked == MotionEvent.ACTION_MOVE && !overDelete) target.postOnAnimation(autoScroll)
+                    }
+                    if (event.actionMasked == MotionEvent.ACTION_MOVE) return@setOnTouchListener true
+                    finishDrag()
+                    if (!moved) return@setOnTouchListener true
+                    if (overDelete) {
+                        edit.remove(index)
+                    } else {
+                        val metrics = gridMetrics(grid, workspace.width - workspace.paddingRight, workspace.height)
                         val cell = PanelConfig.Cell(
                             ((params.leftMargin - metrics.gap + metrics.stepX / 2) / metrics.stepX).coerceIn(0, grid.columns - span),
                             ((params.topMargin - metrics.gap + metrics.stepY / 2) / metrics.stepY).coerceIn(0, grid.rows - 1)
                         )
-                        panelLayout = PanelConfig.move(this, panelLayout, index, cell)
-                        placeButtons()
-                        DebugLog.write(this, "drag move key=$key cell=$cell")
-                    } else {
+                        edit.move(index, cell)
+                    }
+                    showPanel()
+                    true
+                }
+                MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> {
+                    finishDrag()
+                    if (moved) {
+                        moved = false
                         params.leftMargin = startX
                         params.topMargin = startY
                         target.layoutParams = params
-                        if (!editMode) target.performClick()
                     }
-                    true
-                }
-                MotionEvent.ACTION_CANCEL -> {
-                    target.removeCallbacks(longPress)
-                    actionLayer.visibility = View.GONE
-                    params.leftMargin = startX
-                    params.topMargin = startY
-                    target.layoutParams = params
                     true
                 }
                 else -> false
@@ -523,45 +788,21 @@ class FloatingPanelService : Service() {
         }
     }
 
-    private fun isTouchInsideSeekBar(view: View, x: Float, y: Float): Boolean {
-        if (view is SeekBar) return x >= -dp(12) && x <= view.width + dp(12) && y >= -dp(28) && y <= view.height + dp(28)
-        if (view !is ViewGroup) return false
-        for (i in 0 until view.childCount) {
-            val child = view.getChildAt(i)
-            if (child.visibility == View.VISIBLE && isTouchInsideSeekBar(child, x - child.left, y - child.top)) return true
-        }
-        return false
-    }
-
-    private fun isSliderControlTouch(view: View, x: Float, y: Float): Boolean {
-        if (!hasSeekBar(view)) return false
-        return isTouchInsideSeekBar(view, x, y) || y >= view.height * 0.45f
-    }
-
-    private fun hasSeekBar(view: View): Boolean {
-        if (view is SeekBar) return true
-        if (view !is ViewGroup) return false
-        for (i in 0 until view.childCount) {
-            if (hasSeekBar(view.getChildAt(i))) return true
-        }
-        return false
-    }
-
     private fun isOver(view: View, rawX: Float, rawY: Float): Boolean {
         val location = IntArray(2)
         view.getLocationOnScreen(location)
-        return rawX >= location[0] &&
-            rawX <= location[0] + view.width &&
-            rawY >= location[1] &&
-            rawY <= location[1] + view.height
+        val radius = view.width / 2f
+        val x = rawX - location[0] - radius
+        val y = rawY - location[1] - radius
+        return x * x + y * y <= radius * radius
     }
 
-    private fun gridMetrics(grid: PanelConfig.Grid, workspace: View): GridMetrics {
+    private fun gridMetrics(grid: PanelConfig.Grid, width: Int, height: Int): GridMetrics {
         val gap = dp(8)
         return GridMetrics(
             gap,
-            max(gap + 1, (workspace.width - gap) / grid.columns),
-            max(gap + 1, (workspace.height - gap) / grid.rows)
+            max(gap + 1, (width - gap) / grid.columns),
+            max(gap + 1, (height - gap) / grid.rows)
         )
     }
 
@@ -577,23 +818,14 @@ class FloatingPanelService : Service() {
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
-    private fun toolButtonParams(first: Boolean): LinearLayout.LayoutParams =
+    private fun toolPanelParams(showDots: Boolean): LinearLayout.LayoutParams =
         if (isLandscape()) {
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply {
-                if (first) bottomMargin = dp(4) else topMargin = dp(4)
+            LinearLayout.LayoutParams(dp(96), LinearLayout.LayoutParams.MATCH_PARENT).apply {
+                leftMargin = dp(6)
             }
-        } else {
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
-                if (first) rightMargin = dp(4) else leftMargin = dp(4)
-            }
-        }
-
-    private fun toolPanelParams(): LinearLayout.LayoutParams =
-        if (isLandscape()) {
-            LinearLayout.LayoutParams(dp(96), LinearLayout.LayoutParams.MATCH_PARENT)
         } else {
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48)).apply {
-                topMargin = dp(8)
+                topMargin = if (showDots) 0 else dp(8)
             }
         }
 

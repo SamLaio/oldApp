@@ -100,11 +100,16 @@ class PanelHandleService : Service() {
         getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         val settings = Intent(this, EdgeHandleSettingsActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        val openPanel = Intent(this, PanelLauncherActivity::class.java).setAction(QuickActions.ACTION_SHOW_PANEL)
         val notification = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_preferences)
             .setContentTitle(getString(R.string.edge_handle_active))
             .setContentText(getString(R.string.edge_handle_notification))
             .setContentIntent(PendingIntent.getActivity(this, 0, settings, PendingIntent.FLAG_IMMUTABLE))
+            .addAction(Notification.Action.Builder(
+                null, getString(R.string.open_panel),
+                PendingIntent.getActivity(this, 1, openPanel, PendingIntent.FLAG_IMMUTABLE)
+            ).build())
             .setOnlyAlertOnce(true)
             .setOngoing(true)
             .build()

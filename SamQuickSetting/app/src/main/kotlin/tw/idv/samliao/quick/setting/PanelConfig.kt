@@ -6,13 +6,13 @@ import android.content.SharedPreferences
 object PanelConfig {
     const val PREFIX_SETTING = "setting:"
     const val PREFIX_APP = "app:"
+    private const val PREFIX_HIDDEN = "hidden:"
     private const val PREFS = "panel_config"
     private const val KEY_ACTIVE_PANEL = "active_panel"
     private const val KEY_PANEL_COUNT = "panel_count"
     private const val KEY_ITEMS = "items"
     private const val KEY_BACKGROUND = "background"
     private const val KEY_GRID = "grid"
-    private const val KEY_LOCKED = "locked"
     private const val KEY_X = "_x"
     private const val KEY_Y = "_y"
     private const val KEY_COLUMN = "_column"
@@ -21,6 +21,7 @@ object PanelConfig {
     val systemSettings = listOf(
         Setting("brightness", R.string.action_brightness),
         Setting("volume", R.string.action_volume),
+        Setting("mixer", R.string.action_mixer),
         Setting("ringer", R.string.action_ringer),
         Setting("timeout", R.string.action_timeout),
         Setting("rotation", R.string.action_rotation),
@@ -38,7 +39,8 @@ object PanelConfig {
     )
 
     val tools = listOf(
-        Setting("torch", R.string.action_torch)
+        Setting("torch", R.string.action_torch),
+        Setting("screen_light", R.string.action_screen_light)
     )
 
     val settings = systemSettings + indicators + tools
@@ -58,118 +60,220 @@ object PanelConfig {
         Grid("5x6", R.string.grid_5x6, 5, 6)
     )
 
-    fun activePanel(context: Context): Int {
-        val prefs = prefs(context)
-        return prefs.getInt(KEY_ACTIVE_PANEL, 1).coerceIn(1, panelCount(context))
+    data class Entry(val item: String, val hiddenCell: Cell? = null)
+
+    private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    private fun Map<String, *>.countPanels() = ((this[KEY_PANEL_COUNT] as? Int) ?: 1).coerceAtLeast(1)
+    private fun Map<String, *>.active() = ((this[KEY_ACTIVE_PANEL] as? Int) ?: 1).coerceIn(1, countPanels())
+    private fun Map<String, *>.grid() = grids.firstOrNull { it.id == this[KEY_GRID] } ?: grids.first()
+
+    fun activePanel(context: Context): Int = prefs(context).all.active()
+    fun panelCount(context: Context): Int = prefs(context).all.countPanels()
+
+    fun selectPanel(context: Context, number: Int) {
+        if (number in 1..panelCount(context)) prefs(context).edit().putInt(KEY_ACTIVE_PANEL, number).apply()
     }
 
-    fun panelCount(context: Context): Int {
-        val prefs = prefs(context)
-        return prefs.getInt(KEY_PANEL_COUNT, 1).coerceAtLeast(1)
-    }
+    // 讀取舊版單面板時只轉換記憶體中的資料，完成編輯才寫回。
+    private fun Map<String, *>.prefix(number: Int) =
+        if (number == 1 && KEY_PANEL_COUNT !in this && (KEY_ITEMS in this || KEY_BACKGROUND in this)) ""
+        else "panel_${number}_"
 
-    fun items(context: Context): List<String> {
-        val prefs = prefs(context)
-        return prefs.getString(panelKey(activePanel(context), KEY_ITEMS), "")
-            .orEmpty()
-            .split("\n")
-            .filter { it.startsWith(PREFIX_SETTING) || it.startsWith(PREFIX_APP) }
-    }
+    private fun Map<String, *>.entriesFor(number: Int): List<Entry> =
+        (this[prefix(number) + KEY_ITEMS] as? String).orEmpty().lineSequence().mapNotNull { line ->
+            if (!line.startsWith(PREFIX_HIDDEN)) return@mapNotNull Entry(line)
+            val parts = line.split(':', limit = 4)
+            if (parts.size != 4) return@mapNotNull null
+            val column = parts[1].toIntOrNull() ?: return@mapNotNull null
+            val row = parts[2].toIntOrNull() ?: return@mapNotNull null
+            Entry(parts[3], Cell(column, row))
+        }.filter { it.item.startsWith(PREFIX_SETTING) || it.item.startsWith(PREFIX_APP) }.toList()
 
-    fun addSetting(context: Context, id: String) = append(context, "$PREFIX_SETTING$id")
+    private fun List<Entry>.visibleItems() = mapNotNull { if (it.hiddenCell == null) it.item else null }
 
-    fun addApp(context: Context, packageName: String) = append(context, "$PREFIX_APP$packageName")
-
-    fun canAddSetting(context: Context, id: String): Boolean {
-        val grid = grid(context)
-        return usedCellCount(context, grid) + itemCellCount("$PREFIX_SETTING$id", grid) <= capacity(grid)
-    }
-
-    fun canAddApp(context: Context): Boolean {
-        val grid = grid(context)
-        return usedCellCount(context, grid) + 1 <= capacity(grid)
-    }
-
-    fun canUseGrid(context: Context, grid: Grid): Boolean = usedCellCount(context, grid) <= capacity(grid)
-
-    fun clear(context: Context) {
-        val panel = activePanel(context)
-        val editor = prefs(context).edit()
-        items(context).forEachIndexed { index, item -> editor.removePosition(panel, index, item) }
-        editor.remove(panelKey(panel, KEY_ITEMS)).apply()
-    }
-
-    fun removeAt(context: Context, layout: Layout, index: Int) {
-        if (items(context) != layout.items) return
-        val panel = activePanel(context)
-        val editor = prefs(context).edit()
-        val remaining = layout.items.toMutableList().apply { removeAt(index) }
-        for (i in index..layout.items.lastIndex) editor.removePosition(panel, i, layout.items[i])
-        for (i in index..remaining.lastIndex) editor.putCell(panel, i, remaining[i], layout.cells[i + 1])
-        editor.putString(panelKey(panel, KEY_ITEMS), remaining.joinToString("\n")).apply()
-    }
-
-    fun background(context: Context): Background {
-        val prefs = prefs(context)
-        val id = prefs.getString(panelKey(activePanel(context), KEY_BACKGROUND), backgrounds.first().id)
+    private fun Map<String, *>.backgroundFor(number: Int): Background {
+        val id = this[prefix(number) + KEY_BACKGROUND]
         return backgrounds.firstOrNull { it.id == id } ?: backgrounds.first()
     }
 
-    fun setBackground(context: Context, id: String) {
-        prefs(context)
-            .edit()
-            .putString(panelKey(activePanel(context), KEY_BACKGROUND), id)
-            .apply()
+    fun items(context: Context): List<String> = prefs(context).all.run { entriesFor(active()).visibleItems() }
+    fun background(context: Context): Background = prefs(context).all.run { backgroundFor(active()) }
+    fun loadLayout(context: Context): Layout = prefs(context).all.run { readPanel(context, active()).layout }
+
+    fun page(context: Context, number: Int): Pair<Layout, Background> = prefs(context).all.run {
+        require(number in 1..countPanels())
+        readPanel(context, number).let { it.layout to it.background }
     }
 
-    fun grid(context: Context): Grid {
-        val id = prefs(context)
-            .getString(KEY_GRID, grids.first().id)
-        return grids.firstOrNull { it.id == id } ?: grids.first()
-    }
+    private class Panel(var entries: List<Entry>, var background: Background, var layout: Layout)
 
-    fun setGrid(context: Context, id: String) {
-        if (id == grid(context).id) return
-        // 舊像素座標必須先用原格數解讀。
-        loadLayout(context)
-        prefs(context).edit().putString(KEY_GRID, id).apply()
-    }
-
-    fun isLocked(context: Context): Boolean =
-        prefs(context)
-            .getBoolean(KEY_LOCKED, false)
-
-    fun setLocked(context: Context, locked: Boolean) {
-        prefs(context)
-            .edit()
-            .putBoolean(KEY_LOCKED, locked)
-            .apply()
-    }
-
-    fun loadLayout(context: Context): Layout {
-        val items = items(context)
-        val grid = grid(context)
-        val panel = activePanel(context)
-        val prefs = prefs(context)
-        var migrated = false
+    private fun Map<String, *>.readPanel(context: Context, number: Int): Panel {
+        val prefix = prefix(number)
+        val grid = grid()
+        val entries = entriesFor(number)
+        val items = entries.visibleItems()
         val saved = items.mapIndexed { index, item ->
-            val key = panelKey(panel, "$index:$item")
+            val key = "$prefix$index:$item"
+            val column = this[key + KEY_COLUMN] as? Int
+            val row = this[key + KEY_ROW] as? Int
+            val x = this[key + KEY_X] as? Int
+            val y = this[key + KEY_Y] as? Int
             when {
-                prefs.contains(key + KEY_COLUMN) && prefs.contains(key + KEY_ROW) ->
-                    Cell(prefs.getInt(key + KEY_COLUMN, 0), prefs.getInt(key + KEY_ROW, 0))
-                prefs.contains(key + KEY_X) && prefs.contains(key + KEY_Y) -> {
-                    migrated = true
-                    legacyCell(context, grid, prefs.getInt(key + KEY_X, 0), prefs.getInt(key + KEY_Y, 0))
-                }
+                column != null && row != null -> Cell(column, row)
+                x != null && y != null -> legacyCell(context, grid, x, y)
                 else -> null
             }
         }
-        // 若舊清單超過容量，保留所有項目並讓多出的列可捲動。
-        val used = items.sumOf { itemCellCount(it, grid) }
-        val rows = maxOf(grid.rows, (used + grid.columns - 1) / grid.columns)
-        val layout = arrange(items, grid.copy(rows = rows), saved)
-        if (migrated || layout.cells != saved) saveCells(context, layout)
-        return layout
+        return Panel(entries, backgroundFor(number), arrange(items, grid, saved))
+    }
+
+    fun beginEdit(context: Context): Draft = Draft(context)
+
+    class Draft internal constructor(context: Context) {
+        private var original = prefs(context).snapshot()
+        private val panels = MutableList(original.countPanels()) { original.readPanel(context, it + 1) }
+        private var selected = original.active() - 1
+        private var selectedGrid = original.grid()
+        private val current get() = panels[selected]
+
+        val number: Int get() = selected + 1
+        val count: Int get() = panels.size
+        val grid: Grid get() = selectedGrid
+        val layout: Layout get() = current.layout
+        val background: Background get() = current.background
+        val entries: List<Entry> get() = current.entries
+
+        fun page(number: Int): Pair<Layout, Background> {
+            require(number in 1..count)
+            return panels[number - 1].let { it.layout to it.background }
+        }
+
+        fun select(number: Int) {
+            if (number in 1..count) selected = number - 1
+        }
+
+        fun addPanel() {
+            panels.add(Panel(emptyList(), backgrounds.first(), Layout(grid, emptyList(), emptyList())))
+            selected = panels.lastIndex
+        }
+
+        fun removePanel() {
+            if (count == 1) return
+            panels.removeAt(selected)
+            selected = minOf(selected, panels.lastIndex)
+        }
+
+        fun setBackground(id: String) {
+            current.background = backgrounds.firstOrNull { it.id == id } ?: return
+        }
+
+        fun setGrid(grid: Grid): Boolean {
+            if (grid !in grids || panels.any { !it.layout.items.fit(grid) }) return false
+            for (panel in panels) {
+                panel.layout = arrange(panel.layout.items, grid, panel.layout.cells)
+            }
+            selectedGrid = grid
+            return true
+        }
+
+        fun move(index: Int, target: Cell) {
+            if (index !in layout.items.indices || layout.cells[index] == target) return
+            val cells = layout.cells.toMutableList().apply { this[index] = target }
+            current.layout = arrange(layout.items, grid, cells, index)
+        }
+
+        fun remove(index: Int) {
+            if (index !in layout.items.indices) return
+            val entryIndex = entries.indices.filter { entries[it].hiddenCell == null }[index]
+            val updated = entries.toMutableList().apply { removeAt(entryIndex) }
+            replace(updated, layout.cells.toMutableList().apply { removeAt(index) })
+        }
+
+        fun clear() {
+            replace(entries.filter { it.hiddenCell != null }, emptyList())
+        }
+
+        fun add(item: String, cell: Cell): Boolean {
+            if (cell.column !in 0 until grid.columns || cell.row !in 0 until grid.rows) return false
+            if ('\n' in item || '\r' in item || item.substringAfter(':').isBlank()) return false
+            if (!item.startsWith(PREFIX_SETTING) && !item.startsWith(PREFIX_APP)) return false
+            return replace(entries + Entry(item), layout.cells + cell, layout.items.size)
+        }
+
+        fun toggleHidden(entryIndex: Int): Boolean {
+            val entry = entries.getOrNull(entryIndex) ?: return false
+            val index = entries.take(entryIndex).count { it.hiddenCell == null }
+            val updated = entries.toMutableList()
+            val cells = layout.cells.toMutableList()
+            val cell = entry.hiddenCell
+            return if (cell == null) {
+                updated[entryIndex] = Entry(entry.item, cells.removeAt(index))
+                replace(updated, cells)
+            } else {
+                updated[entryIndex] = Entry(entry.item)
+                cells.add(index, cell)
+                replace(updated, cells, index)
+            }
+        }
+
+        // 新增或還原要先確認容量。舊版已超量的面板仍可隱藏、移除或移動項目。
+        private fun replace(updated: List<Entry>, cells: List<Cell>, inserting: Int? = null): Boolean {
+            val items = updated.visibleItems()
+            if (inserting != null && !items.fit(grid)) return false
+            current.layout = arrange(items, grid, cells, inserting)
+            current.entries = updated
+            return true
+        }
+
+        fun save(context: Context): Boolean {
+            val prefs = prefs(context)
+            if (prefs.snapshot() != original) return false
+            val next = mutableMapOf<String, Any>(
+                KEY_PANEL_COUNT to count, KEY_ACTIVE_PANEL to number, KEY_GRID to grid.id
+            )
+            panels.forEachIndexed { index, panel ->
+                val prefix = "panel_${index + 1}_"
+                next[prefix + KEY_BACKGROUND] = panel.background.id
+                next[prefix + KEY_ITEMS] = panel.entries.joinToString("\n") { (item, cell) ->
+                    if (cell == null) item else "$PREFIX_HIDDEN${cell.column}:${cell.row}:$item"
+                }
+                panel.layout.items.forEachIndexed { i, item ->
+                    val key = "$prefix$i:$item"
+                    val cell = panel.layout.cells[i]
+                    next[key + KEY_COLUMN] = cell.column
+                    next[key + KEY_ROW] = cell.row
+                }
+            }
+            if (!prefs.write(original, next)) {
+                // commit 失敗時 Android 仍可能已更換記憶體中的值。
+                if (prefs.snapshot() == next) prefs.write(next, original)
+                return false
+            }
+            original = next
+            return true
+        }
+    }
+
+    // 僅重排面板所屬的鍵，保留同檔其他設定。
+    private val panelData = Regex("""(?:panel_[0-9]+_)?(?:items|background|[0-9]+:(?:setting|app):.+_(?:column|row|x|y))""")
+
+    private fun SharedPreferences.snapshot() = all.filterKeys {
+        it == KEY_PANEL_COUNT || it == KEY_ACTIVE_PANEL || it == KEY_GRID || it == "locked" || panelData.matches(it)
+    }
+
+    private fun SharedPreferences.write(old: Map<String, *>, values: Map<String, *>): Boolean {
+        val editor = edit()
+        for (key in old.keys - values.keys) editor.remove(key)
+        for ((key, value) in values) {
+            when (value) {
+                is String -> editor.putString(key, value)
+                is Int -> editor.putInt(key, value)
+                is Boolean -> editor.putBoolean(key, value)
+                else -> return false
+            }
+        }
+        return editor.commit()
     }
 
     private fun legacyCell(context: Context, grid: Grid, x: Int, y: Int): Cell {
@@ -184,13 +288,14 @@ object PanelConfig {
         return Cell((x - gap + stepX / 2) / stepX, (y - gap + stepY / 2) / stepY)
     }
 
-    fun move(context: Context, layout: Layout, index: Int, target: Cell): Layout {
-        if (layout.cells[index] == target || items(context) != layout.items) return layout
-        val requested = layout.cells.toMutableList().apply { this[index] = target }
-        return arrange(layout.items, layout.grid, requested, index).also { saveCells(context, it) }
-    }
+    private fun List<String>.fit(grid: Grid) =
+        sumOf { itemCellCount(it, grid) } <= grid.columns * grid.rows
 
-    private fun arrange(items: List<String>, grid: Grid, saved: List<Cell?>, moving: Int? = null): Layout {
+    private fun arrange(items: List<String>, base: Grid, saved: List<Cell?>, moving: Int? = null): Layout {
+        // 舊版超量清單以額外的可捲動列顯示，避免截斷。
+        val used = items.sumOf { itemCellCount(it, base) }
+        val rows = maxOf(base.rows, (used + base.columns - 1) / base.columns)
+        val grid = base.copy(rows = rows)
         val spans = items.map { itemCellCount(it, grid) }
         val order = items.indices.sortedByDescending { spans[it] }
         val placed = mutableMapOf<Int, Cell>()
@@ -234,24 +339,6 @@ object PanelConfig {
         return Layout(grid, items, items.indices.map { placed.getValue(it) })
     }
 
-    private fun saveCells(context: Context, layout: Layout) {
-        val panel = activePanel(context)
-        val editor = prefs(context).edit()
-        layout.items.forEachIndexed { index, item -> editor.putCell(panel, index, item, layout.cells[index]) }
-        editor.apply()
-    }
-
-    private fun SharedPreferences.Editor.putCell(panel: Int, index: Int, item: String, cell: Cell) {
-        val key = panelKey(panel, "$index:$item")
-        putInt(key + KEY_COLUMN, cell.column)
-        putInt(key + KEY_ROW, cell.row)
-    }
-
-    private fun SharedPreferences.Editor.removePosition(panel: Int, index: Int, item: String) {
-        val key = panelKey(panel, "$index:$item")
-        remove(key + KEY_COLUMN).remove(key + KEY_ROW).remove(key + KEY_X).remove(key + KEY_Y)
-    }
-
     fun settingLabel(context: Context, id: String): String =
         settings.firstOrNull { it.id == id }?.let { context.getString(it.labelRes) } ?: id
 
@@ -260,14 +347,6 @@ object PanelConfig {
             val info = context.packageManager.getApplicationInfo(packageName, 0)
             info.loadLabel(context.packageManager).toString()
         }.getOrElse { packageName }
-
-    private fun append(context: Context, item: String) {
-        val panel = activePanel(context)
-        val items = items(context)
-        val editor = prefs(context).edit()
-        editor.removePosition(panel, items.size, item)
-        editor.putString(panelKey(panel, KEY_ITEMS), (items + item).joinToString("\n")).apply()
-    }
 
     data class Setting(val id: String, val labelRes: Int)
 
@@ -283,44 +362,6 @@ object PanelConfig {
     data class Cell(val column: Int, val row: Int)
 
     data class Layout(val grid: Grid, val items: List<String>, val cells: List<Cell>)
-
-    private fun prefs(context: Context): SharedPreferences {
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        migrateToPanels(prefs)
-        return prefs
-    }
-
-    private fun migrateToPanels(prefs: SharedPreferences) {
-        if (prefs.contains(KEY_PANEL_COUNT)) return
-
-        val editor = prefs.edit()
-            .putInt(KEY_PANEL_COUNT, 1)
-            .putInt(KEY_ACTIVE_PANEL, 1)
-
-        prefs.getString(KEY_ITEMS, null)?.let {
-            editor.putString(panelKey(1, KEY_ITEMS), it)
-            editor.remove(KEY_ITEMS)
-        }
-        prefs.getString(KEY_BACKGROUND, null)?.let {
-            editor.putString(panelKey(1, KEY_BACKGROUND), it)
-            editor.remove(KEY_BACKGROUND)
-        }
-
-        prefs.all.forEach { (key, value) ->
-            if ((key.endsWith(KEY_X) || key.endsWith(KEY_Y)) && value is Int) {
-                editor.putInt(panelKey(1, key), value)
-                editor.remove(key)
-            }
-        }
-        editor.apply()
-    }
-
-    private fun panelKey(panel: Int, key: String): String = "panel_${panel}_$key"
-
-    private fun capacity(grid: Grid): Int = grid.columns * grid.rows
-
-    private fun usedCellCount(context: Context, grid: Grid): Int =
-        items(context).sumOf { itemCellCount(it, grid) }
 
     fun itemCellCount(item: String, grid: Grid): Int {
         val id = item.removePrefix(PREFIX_SETTING)

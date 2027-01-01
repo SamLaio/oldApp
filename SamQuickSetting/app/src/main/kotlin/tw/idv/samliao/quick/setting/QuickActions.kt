@@ -1,22 +1,22 @@
 package tw.idv.samliao.quick.setting
 
 import android.Manifest
-import android.app.NotificationManager
-import android.content.ActivityNotFoundException
 import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.nfc.NfcAdapter
 import android.os.BatteryManager
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.os.StatFs
+import android.os.SystemClock
 import android.provider.Settings
 import android.widget.Toast
 import java.util.Locale
@@ -25,26 +25,19 @@ object QuickActions {
     const val ACTION_SHOW_PANEL = "tw.idv.samliao.quick.setting.SHOW_PANEL"
     private const val ACTION_TETHER_SETTINGS = "android.settings.TETHER_SETTINGS"
     private const val PREFS = "quick_actions"
-    private const val KEY_TORCH_ON = "torch_on"
+    private const val KEY_TORCH_MINUTES = "torch_minutes"
+    private const val MINUTE = 60_000L
+    private var torch: Torch? = null
+    internal var hotspotEnabled: Boolean? = null
 
     fun run(context: Context, id: String): Boolean {
         DebugLog.write(context, "run action=$id")
         val result = runCatching {
             when (id) {
-                "brightness" -> toggleBrightness(context)
-                "volume" -> cycleVolume(context).let { true }
-                "ringer" -> toggleRinger(context)
-                "timeout" -> cycleScreenTimeout(context)
                 "rotation" -> toggleAutoRotate(context)
                 "sync" -> toggleAutoSync().let { true }
                 "torch" -> toggleTorch(context)
-                "wifi" -> openWifi(context).let { true }
-                "bluetooth" -> openBluetooth(context).let { true }
-                "location" -> openLocation(context).let { true }
-                "hotspot" -> openHotspot(context).let { true }
-                "nfc" -> openNfc(context).let { true }
                 "storage" -> Toast.makeText(context, storageInfo(context), Toast.LENGTH_LONG).show().let { true }
-                "battery" -> Toast.makeText(context, batteryStatus(context), Toast.LENGTH_LONG).show().let { true }
                 else -> false
             }
         }.getOrElse {
@@ -55,11 +48,24 @@ object QuickActions {
         return result
     }
 
-    fun openWifi(context: Context) = openSettings(context, Settings.ACTION_WIFI_SETTINGS)
-    fun openBluetooth(context: Context) = openSettings(context, Settings.ACTION_BLUETOOTH_SETTINGS)
-    fun openLocation(context: Context) = openSettings(context, Settings.ACTION_LOCATION_SOURCE_SETTINGS)
-    fun openHotspot(context: Context) = openSettings(context, ACTION_TETHER_SETTINGS, Settings.ACTION_WIRELESS_SETTINGS)
-    fun openNfc(context: Context) = openSettings(context, Settings.ACTION_NFC_SETTINGS, Settings.ACTION_WIRELESS_SETTINGS)
+    fun openSystemSetting(context: Context, id: String): Boolean {
+        fun open(action: String): Boolean = try {
+            context.startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            true
+        } catch (error: RuntimeException) {
+            DebugLog.write(context, "open settings action=$action error=${error.javaClass.simpleName}")
+            false
+        }
+
+        return when (id) {
+            "wifi" -> open(Settings.ACTION_WIFI_SETTINGS)
+            "bluetooth" -> open(Settings.ACTION_BLUETOOTH_SETTINGS)
+            "location" -> open(Settings.ACTION_LOCATION_SOURCE_SETTINGS)
+            "hotspot" -> open(ACTION_TETHER_SETTINGS) || open(Settings.ACTION_WIRELESS_SETTINGS)
+            "nfc" -> open(Settings.ACTION_NFC_SETTINGS) || open(Settings.ACTION_WIRELESS_SETTINGS)
+            else -> false
+        }
+    }
 
     fun status(context: Context, id: String): String =
         runCatching {
@@ -70,11 +76,12 @@ object QuickActions {
                 "timeout" -> timeoutStatus(context)
                 "rotation" -> onOff(Settings.System.getInt(context.contentResolver, Settings.System.ACCELEROMETER_ROTATION, 0) == 1)
                 "sync" -> onOff(ContentResolver.getMasterSyncAutomatically())
-                "torch" -> onOff(context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_TORCH_ON, false))
-                "wifi" -> if (isWifiActive(context)) "目前使用 Wi-Fi，點選開設定頁" else "點選開 Wi-Fi 設定"
+                "torch" -> torch?.enabled?.let(::onOff) ?: "無法使用"
+                "wifi" -> "${onOff(isWifiEnabled(context))}，點選開 Wi-Fi 設定"
+                "mixer", "screen_light" -> panelStatus(context, id)
                 "bluetooth" -> "點選開 Bluetooth 設定"
                 "location" -> locationStatus(context)
-                "hotspot" -> "點選開 Wi-Fi 熱點設定"
+                "hotspot" -> hotspotEnabled?.let(::onOff) ?: "設定"
                 "nfc" -> nfcStatus(context)
                 "storage" -> storageInfo(context).replace("\n", " / ")
                 "battery" -> batteryStatus(context)
@@ -91,11 +98,13 @@ object QuickActions {
                 "timeout" -> timeoutStatus(context)
                 "rotation" -> onOffShort(Settings.System.getInt(context.contentResolver, Settings.System.ACCELEROMETER_ROTATION, 0) == 1)
                 "sync" -> onOffShort(ContentResolver.getMasterSyncAutomatically())
-                "torch" -> onOffShort(context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_TORCH_ON, false))
+                "torch" -> torch?.status() ?: "無法使用"
                 "wifi" -> wifiSsid(context)
+                "mixer" -> "分項音量"
+                "screen_light" -> "螢幕燈"
                 "bluetooth" -> onOffShort(isBluetoothOn(context))
                 "location" -> locationStatusShort(context)
-                "hotspot" -> "設定頁"
+                "hotspot" -> hotspotEnabled?.let(::onOffShort) ?: "設定"
                 "nfc" -> nfcStatusShort(context)
                 "storage" -> storageFreePercent(context)
                 "battery" -> "${batteryPercent(context)}%"
@@ -103,15 +112,26 @@ object QuickActions {
             }
         }.getOrDefault("")
 
+    fun showPanelLine(context: Context, id: String): Boolean = when (id) {
+        "brightness", "rotation", "sync", "location", "battery" -> true
+        "wifi" -> context.applicationContext.getSystemService(WifiManager::class.java) != null
+        "bluetooth" -> context.packageManager.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH)
+        "nfc" -> context.packageManager.hasSystemFeature(PackageManager.FEATURE_NFC)
+        "torch" -> torch?.enabled != null
+        "hotspot" -> hotspotEnabled != null
+        else -> false
+    }
+
     fun panelColor(context: Context, id: String): Int =
         runCatching {
             if (id == "battery") return@runCatching batteryLineColor(context)
             val enabled = when (id) {
                 "rotation" -> Settings.System.getInt(context.contentResolver, Settings.System.ACCELEROMETER_ROTATION, 0) == 1
                 "sync" -> ContentResolver.getMasterSyncAutomatically()
-                "torch" -> context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_TORCH_ON, false)
+                "torch" -> torch?.enabled
+                "hotspot" -> hotspotEnabled
                 "brightness" -> isAutoBrightness(context)
-                "wifi" -> isWifiActive(context)
+                "wifi" -> isWifiEnabled(context)
                 "bluetooth" -> isBluetoothOn(context)
                 "location" -> Settings.Secure.getInt(context.contentResolver, Settings.Secure.LOCATION_MODE, Settings.Secure.LOCATION_MODE_OFF) != Settings.Secure.LOCATION_MODE_OFF
                 "nfc" -> isNfcOn(context)
@@ -129,6 +149,8 @@ object QuickActions {
             when (id) {
                 "brightness" -> brightnessIcon(context)
                 "volume" -> volumeIcon(context)
+                "mixer" -> R.drawable.ic_volume_control
+                "screen_light" -> R.drawable.ic_brightness_high
                 "ringer" -> when (context.getSystemService(AudioManager::class.java).ringerMode) {
                     AudioManager.RINGER_MODE_NORMAL -> R.drawable.ic_sound
                     AudioManager.RINGER_MODE_VIBRATE -> R.drawable.ic_vibro
@@ -148,15 +170,6 @@ object QuickActions {
                 else -> 0
             }
         }.getOrDefault(0)
-
-    fun cycleVolume(context: Context) {
-        val max = volumeMax(context)
-        val current = volumeIndex(context)
-        val steps = intArrayOf(0, max / 4, max / 2, max * 3 / 4, max).distinct().toIntArray()
-        val next = steps.firstOrNull { it > current } ?: steps[0]
-        val actual = setVolumeIndex(context, next)
-        DebugLog.write(context, "volume cycle max=$max current=$current target=$next actual=$actual")
-    }
 
     fun volumeMax(context: Context): Int =
         context.getSystemService(AudioManager::class.java).getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
@@ -184,51 +197,18 @@ object QuickActions {
         return actual
     }
 
-    fun toggleRinger(context: Context): Boolean {
-        val audio = context.getSystemService(AudioManager::class.java)
-        val notificationManager = context.getSystemService(NotificationManager::class.java)
-        val before = audio.ringerMode
-        val target = if (before == AudioManager.RINGER_MODE_NORMAL) {
-            AudioManager.RINGER_MODE_VIBRATE
-        } else {
-            AudioManager.RINGER_MODE_NORMAL
-        }
-        try {
-            audio.ringerMode = target
-        } catch (_: SecurityException) {
-            requestRingerPolicyAccess(context)
-            return true
-        }
-        val actual = audio.ringerMode
-        DebugLog.write(context, "ringer toggle before=$before target=$target actual=$actual")
-        if (actual != target && !notificationManager.isNotificationPolicyAccessGranted) {
-            requestRingerPolicyAccess(context)
-            return true
-        }
-        return actual == target
-    }
-
     fun toggleAutoSync() {
         ContentResolver.setMasterSyncAutomatically(!ContentResolver.getMasterSyncAutomatically())
     }
 
-    fun toggleBrightness(context: Context): Boolean {
+    fun toggleAutoBrightness(context: Context): Boolean {
         if (!canWriteSettings(context)) return false
-        val resolver = context.contentResolver
-        val mode = Settings.System.getInt(resolver, Settings.System.SCREEN_BRIGHTNESS_MODE, 0)
-        if (mode == Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC) {
-            Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
-            Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS, 64)
+        val mode = if (isAutoBrightness(context)) {
+            Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL
         } else {
-            val current = Settings.System.getInt(resolver, Settings.System.SCREEN_BRIGHTNESS, 128)
-            val next = intArrayOf(64, 128, 192, 255).firstOrNull { it > current }
-            if (next == null) {
-                Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC)
-            } else {
-                Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS, next)
-            }
+            Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC
         }
-        return true
+        return Settings.System.putInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS_MODE, mode)
     }
 
     fun brightnessPercent(context: Context): Int =
@@ -243,14 +223,6 @@ object QuickActions {
         return true
     }
 
-    fun cycleScreenTimeout(context: Context): Boolean {
-        if (!canWriteSettings(context)) return false
-        val values = intArrayOf(15_000, 30_000, 60_000, 120_000)
-        val current = Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_OFF_TIMEOUT, values[1])
-        Settings.System.putInt(context.contentResolver, Settings.System.SCREEN_OFF_TIMEOUT, values.firstOrNull { it > current } ?: values[0])
-        return true
-    }
-
     fun toggleAutoRotate(context: Context): Boolean {
         if (!canWriteSettings(context)) return false
         val resolver = context.contentResolver
@@ -259,18 +231,117 @@ object QuickActions {
         return true
     }
 
+    fun torchMinutes(context: Context): Int =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(KEY_TORCH_MINUTES, 15).coerceAtLeast(0)
+
+    fun setTorchMinutes(context: Context, minutes: Int) {
+        val value = minutes.coerceAtLeast(0)
+        if (value == torchMinutes(context)) return
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putInt(KEY_TORCH_MINUTES, value).apply()
+        torch?.apply {
+            schedule()
+            refresh?.invoke()
+        }
+    }
+
+    internal fun watchTorch(context: Context, refresh: (() -> Unit)?) {
+        if (refresh != null && torch == null) {
+            val app = context.applicationContext
+            torch = runCatching {
+                val camera = app.getSystemService(CameraManager::class.java)
+                val id = camera.cameraIdList.firstOrNull {
+                    camera.getCameraCharacteristics(it)[CameraCharacteristics.FLASH_INFO_AVAILABLE] == true
+                } ?: return
+                Torch(app, camera, id)
+            }.getOrNull()
+        }
+        torch?.refresh = refresh
+        torch?.releaseIfIdle()
+    }
+
     fun toggleTorch(context: Context): Boolean {
         if (context.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return false
-        val camera = context.getSystemService(CameraManager::class.java)
-        val id = camera.cameraIdList.firstOrNull {
-            camera.getCameraCharacteristics(it)
-                .get(android.hardware.camera2.CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-        } ?: return false
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val enabled = !prefs.getBoolean(KEY_TORCH_ON, false)
-        camera.setTorchMode(id, enabled)
-        prefs.edit().putBoolean(KEY_TORCH_ON, enabled).apply()
-        return true
+        return torch?.toggle() ?: false
+    }
+
+    private class Torch(val app: Context, val camera: CameraManager, val id: String) : CameraManager.TorchCallback() {
+        private val handler = Handler(Looper.getMainLooper())
+        var refresh: (() -> Unit)? = null
+        var enabled: Boolean? = null
+            private set
+        private var owned = false
+        private var deadline = 0L
+        private val tick = Runnable { countdown() }
+
+        init {
+            camera.registerTorchCallback(this, handler)
+        }
+
+        override fun onTorchModeChanged(cameraId: String, enabled: Boolean) = update(cameraId, enabled)
+        override fun onTorchModeUnavailable(cameraId: String) = update(cameraId, null)
+
+        private fun update(cameraId: String, state: Boolean?) {
+            if (cameraId != id || torch !== this) return
+            if (enabled == state) return
+            enabled = state
+            if (state != true) owned = false
+            schedule()
+            refresh?.invoke()
+            releaseIfIdle()
+        }
+
+        fun toggle(): Boolean {
+            val current = enabled ?: return false
+            camera.setTorchMode(id, !current)
+            owned = !current
+            if (current) schedule()
+            return true
+        }
+
+        fun schedule() {
+            handler.removeCallbacks(tick)
+            deadline = 0L
+            if (!owned || enabled != true) return
+            val minutes = torchMinutes(app)
+            if (minutes == 0) return
+            deadline = SystemClock.elapsedRealtime() + minutes * MINUTE
+            remind("手電筒將在 $minutes 分鐘後自動關閉")
+            handler.postDelayed(tick, MINUTE)
+        }
+
+        fun status(): String {
+            if (deadline == 0L) return enabled?.let(::onOffShort) ?: "無法使用"
+            val remaining = (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0)
+            return "剩 ${(remaining + MINUTE - 1) / MINUTE} 分"
+        }
+
+        private fun countdown() {
+            if (!owned || enabled != true || deadline == 0L) return
+            val remaining = deadline - SystemClock.elapsedRealtime()
+            if (remaining > 0) {
+                if (remaining <= MINUTE) remind("手電筒將在 1 分鐘內自動關閉")
+                handler.postDelayed(tick, minOf(remaining, MINUTE))
+            } else {
+                deadline = 0L
+                runCatching { camera.setTorchMode(id, false) }
+                    .onSuccess {
+                        owned = false
+                        remind("手電筒已自動關閉")
+                        releaseIfIdle()
+                    }
+                    .onFailure { remind("手電筒無法自動關閉，請手動確認") }
+            }
+            refresh?.invoke()
+        }
+
+        private fun remind(message: String) = Toast.makeText(app, message, Toast.LENGTH_SHORT).show()
+
+        fun releaseIfIdle() {
+            if (refresh == null && !owned) {
+                torch = null
+                runCatching { camera.unregisterTorchCallback(this) }
+            }
+        }
     }
 
     fun launchApp(context: Context, packageName: String): Boolean {
@@ -370,7 +441,9 @@ object QuickActions {
         }
 
     private fun timeoutStatus(context: Context): String {
-        val seconds = Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_OFF_TIMEOUT, 0) / 1000
+        val millis = Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_OFF_TIMEOUT, 0)
+        if (millis == Int.MAX_VALUE) return "無限制"
+        val seconds = millis / 1000
         return if (seconds >= 60) "${seconds / 60} 分鐘" else "$seconds 秒"
     }
 
@@ -384,21 +457,18 @@ object QuickActions {
         return onOffShort(mode != Settings.Secure.LOCATION_MODE_OFF)
     }
 
-    private fun isWifiActive(context: Context): Boolean {
-        val connectivity = context.getSystemService(ConnectivityManager::class.java)
-        val network = connectivity.activeNetwork ?: return false
-        return connectivity.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-    }
+    private fun isWifiEnabled(context: Context): Boolean =
+        context.applicationContext.getSystemService(WifiManager::class.java)?.isWifiEnabled == true
 
     private fun wifiSsid(context: Context): String {
-        if (!isWifiActive(context)) return "Wi-Fi"
+        if (!isWifiEnabled(context)) return "Wi-Fi"
         val ssid = runCatching {
-            context.getSystemService(WifiManager::class.java).connectionInfo?.ssid
+            context.applicationContext.getSystemService(WifiManager::class.java)?.connectionInfo?.ssid
         }.getOrNull()?.trim('"')
         return ssid?.takeUnless { it.isBlank() || it == "<unknown ssid>" || it == "0x" } ?: "Wi-Fi"
     }
 
-    private fun isAutoBrightness(context: Context): Boolean =
+    fun isAutoBrightness(context: Context): Boolean =
         Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS_MODE, 0) == Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC
 
     private fun isBluetoothOn(context: Context): Boolean =
@@ -433,23 +503,6 @@ object QuickActions {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         )
         return false
-    }
-
-    private fun requestRingerPolicyAccess(context: Context) {
-        Toast.makeText(context, R.string.ringer_policy_access_required, Toast.LENGTH_SHORT).show()
-        openSettings(context, Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)
-        DebugLog.write(context, "ringer needs notification policy access")
-    }
-
-    private fun openSettings(context: Context, action: String, fallbackAction: String? = null) {
-        DebugLog.write(context, "open settings action=$action fallback=$fallbackAction")
-        try {
-            context.startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        } catch (_: ActivityNotFoundException) {
-            if (fallbackAction != null) {
-                runCatching { context.startActivity(Intent(fallbackAction).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-            }
-        }
     }
 
     private fun formatBytes(bytes: Long): String {

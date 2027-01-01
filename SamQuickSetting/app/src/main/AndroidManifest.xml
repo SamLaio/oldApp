@@ -7,6 +7,7 @@
     <uses-feature android:name="android.hardware.nfc" android:required="false" />
 
     <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
@@ -45,6 +46,14 @@
         <activity
             android:name=".EdgeHandleSettingsActivity"
             android:exported="false" />
+
+        <activity
+            android:name=".PanelTools"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@style/PanelLauncherTheme" />
 
         <activity
             android:name=".PanelLauncherActivity"

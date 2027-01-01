@@ -1,7 +1,8 @@
 <resources>
     <string name="app_name">SamQuickSetting</string>
-    <string name="app_summary">建立一個可放設定鈕、可移動按鈕與可設定背景的懸浮快捷面板。</string>
+    <string name="app_summary">點「編輯面板」後，點空格的「＋」新增按鈕，或點上方中央的面板標題開啟管理選單。按「完成」儲存。</string>
     <string name="open_floating_panel">開啟懸浮面板</string>
+    <string name="open_panel">開啟面板</string>
     <string name="show_edge_handle">顯示側邊條</string>
     <string name="hide_edge_handle">隱藏側邊條</string>
     <string name="edge_handle_settings">側邊條設定</string>
@@ -33,8 +34,14 @@
     <string name="background_carbon_violet">紫色點紋</string>
     <string name="background_circles_blue">藍色泡泡</string>
     <string name="background_circles_green">綠色泡泡</string>
-    <string name="clear_panel">清空面板內容</string>
-    <string name="panel_items_title">目前面板內容</string>
+    <string name="clear_panel">清空顯示中的項目</string>
+    <string name="clear_panel_message">要清空目前面板上所有顯示中的項目嗎？已隱藏的項目會保留。按「完成」後才會儲存這項變更。</string>
+    <string name="clear_visible">確認刪除</string>
+    <string name="panel_items_title">面板項目（隱藏／還原）</string>
+    <string name="hide_item">%1$d. %2$s　隱藏</string>
+    <string name="restore_item">%1$d. %2$s（已隱藏）　還原</string>
+    <string name="restore_no_space">空格不足，項目仍保留在隱藏清單。請先隱藏其他項目或增加面板格數。</string>
+    <string name="panel_changed">面板內容已變更，請重新選擇。</string>
     <string name="panel_empty">尚未加入任何項目。</string>
     <string name="panel_title">SamQuickSetting</string>
     <string name="panel_no_space">目前格數已放滿，請先刪除按鈕或改用更大的格數。</string>
@@ -46,12 +53,18 @@
     <string name="action_failed">這個動作目前無法執行，請先確認權限或設定。</string>
     <string name="action_brightness">亮度</string>
     <string name="action_volume">音量</string>
+    <string name="action_mixer">分項音量</string>
     <string name="action_ringer">鈴聲/震動模式</string>
     <string name="ringer_policy_access_required">請允許 SamQuickSetting 使用勿擾模式存取權</string>
     <string name="action_timeout">螢幕逾時</string>
     <string name="action_rotation">自動旋轉</string>
     <string name="action_sync">自動同步</string>
     <string name="action_torch">手電筒</string>
+    <string name="action_screen_light">螢幕燈</string>
+    <string name="torch_timer">手電筒自動關閉時間</string>
+    <string name="torch_camera_permission">手電筒相機權限（應用程式資訊）</string>
+    <string name="torch_timer_off">不自動關閉</string>
+    <string name="torch_minutes">%1$d 分鐘</string>
     <string name="action_app">應用程式</string>
     <string name="action_storage">儲存空間資訊</string>
     <string name="action_battery">電量</string>
