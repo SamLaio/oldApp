@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.content.res.Configuration
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.Drawable
@@ -134,7 +135,10 @@ class FloatingPanelService : Service() {
                 }
             }
         }
-        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            if (edit != null) isMotionEventSplittingEnabled = false
+        }
         root.addView(body, if (landscape) {
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
         } else {
@@ -213,12 +217,7 @@ class FloatingPanelService : Service() {
                 }
             })
         }
-        val toolLayer = FrameLayout(this)
-        toolLayer.addView(tools)
-        if (deleteTarget != null) {
-            toolLayer.addView(deleteTarget, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER))
-        }
-        root.addView(toolLayer, toolPanelParams(showDots))
+        root.addView(tools, toolPanelParams(showDots))
 
         val params = WindowManager.LayoutParams(
             panelWidth(),
@@ -243,6 +242,18 @@ class FloatingPanelService : Service() {
                 if (window.layoutParams.width != params.width || window.layoutParams.height != params.height) {
                     windowManager.updateViewLayout(window, params)
                 }
+            }
+            if (deleteTarget != null) {
+                val size = dp(48)
+                panelWindow?.addView(deleteTarget, FrameLayout.LayoutParams(size, size).apply {
+                    if (landscape) {
+                        gravity = Gravity.RIGHT or Gravity.CENTER_VERTICAL
+                        rightMargin = root.paddingRight + (tools.layoutParams.width - size) / 2
+                    } else {
+                        gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                        bottomMargin = root.paddingBottom
+                    }
+                })
             }
         }
             .onSuccess {
@@ -303,15 +314,18 @@ class FloatingPanelService : Service() {
         val workspace = FrameLayout(this).apply {
             setBackgroundResource(style.drawableRes)
             minimumHeight = dp(8) * (grid.rows + 1) + dp(112) * grid.rows
-            // 滿格或整列滑桿時，右側仍可起手捲動。
-            if (edit != null) setPadding(0, 0, dp(24), 0)
+            if (edit != null) {
+                // 兩側都可起手捲動，第二指交給原按鈕取消拖曳。
+                setPadding(dp(12), 0, dp(12), 0)
+                isMotionEventSplittingEnabled = false
+            }
         }
         val scroll = object : ScrollView(this@FloatingPanelService) {
             private var metrics: GridMetrics? = null
 
             // 在子項目第一次量測前就排好格位，預覽及切頁都不必等下一幀。
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                val next = gridMetrics(grid, MeasureSpec.getSize(widthMeasureSpec) - workspace.paddingRight,
+                val next = workspace.gridMetrics(grid, MeasureSpec.getSize(widthMeasureSpec),
                     max(workspace.minimumHeight, MeasureSpec.getSize(heightMeasureSpec)))
                 if (metrics != next) {
                     metrics = next
@@ -319,7 +333,7 @@ class FloatingPanelService : Service() {
                         (button.layoutParams as FrameLayout.LayoutParams).apply {
                             width = next.stepX * span - next.gap
                             height = next.stepY - next.gap
-                            leftMargin = next.gap + cell.column * next.stepX
+                            leftMargin = next.left + cell.column * next.stepX
                             topMargin = next.gap + cell.row * next.stepY
                         }
                     }
@@ -653,10 +667,10 @@ class FloatingPanelService : Service() {
         ImageView(this).apply {
             visibility = View.INVISIBLE
             contentDescription = "拖到這裡刪除按鈕"
-            setImageResource(R.drawable.ic_trash)
-            setPadding(dp(12), dp(12), dp(12), dp(12))
+            setImageResource(android.R.drawable.ic_menu_delete)
+            imageTintList = ColorStateList.valueOf(Color.WHITE)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
             background = deleteBallBackground()
-            alpha = 0.92f
         }
 
     private fun appIcon(packageName: String): Drawable? =
@@ -672,30 +686,19 @@ class FloatingPanelService : Service() {
         span: Int
     ) {
         val slop = ViewConfiguration.get(this).scaledTouchSlop
-        var downRawX = 0f
-        var downRawY = 0f
         val scroll = workspace.parent as ScrollView
         val location = IntArray(2)
-        var startX = 0
-        var startY = 0
+        var downRawX = 0f
+        var downRawY = 0f
+        var anchorX = 0f
+        var anchorY = 0f
         var startScrollY = 0
-        var rawX = 0f
         var rawY = 0f
-        var moved = false
-        var overDelete = false
-
-        fun position() {
-            val params = view.layoutParams as FrameLayout.LayoutParams
-            val dx = (rawX - downRawX).toInt()
-            val dy = (rawY - downRawY).toInt() + scroll.scrollY - startScrollY
-            params.leftMargin = (startX + dx).coerceIn(0, max(0, workspace.width - workspace.paddingRight - view.width))
-            params.topMargin = (startY + dy).coerceIn(0, max(0, workspace.height - view.height))
-            view.layoutParams = params
-        }
+        var preview: View? = null
 
         val autoScroll = object : Runnable {
             override fun run() {
-                if (!moved || overDelete || !isCurrent(view)) return
+                if (preview == null || deleteTarget.isActivated || !isCurrent(view)) return
                 scroll.getLocationOnScreen(location)
                 val y = rawY - location[1]
                 val edge = minOf(dp(48), scroll.height / 3)
@@ -706,16 +709,17 @@ class FloatingPanelService : Service() {
                 }
                 val before = scroll.scrollY
                 scroll.scrollBy(0, step)
-                if (scroll.scrollY != before) {
-                    position()
-                    view.postOnAnimation(this)
-                }
+                if (scroll.scrollY != before) view.postOnAnimation(this)
             }
         }
 
         val finishDrag = {
             view.removeCallbacks(autoScroll)
+            preview?.let { panelWindow?.removeView(it) }
+            preview = null
+            view.alpha = 1f
             deleteTarget.visibility = View.INVISIBLE
+            deleteTarget.isActivated = false
             scroll.requestDisallowInterceptTouchEvent(false)
             cancelDrag = null
         }
@@ -723,50 +727,62 @@ class FloatingPanelService : Service() {
         view.setOnTouchListener { target, event ->
             if (!isCurrent(target) || draft !== edit) return@setOnTouchListener true
             if (event.actionMasked != MotionEvent.ACTION_DOWN && cancelDrag !== finishDrag) return@setOnTouchListener true
-            val params = target.layoutParams as FrameLayout.LayoutParams
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     if (cancelDrag != null) return@setOnTouchListener true
                     scroll.requestDisallowInterceptTouchEvent(true)
                     downRawX = event.rawX
                     downRawY = event.rawY
-                    startX = params.leftMargin
-                    startY = params.topMargin
+                    panelWindow?.getLocationOnScreen(location)
+                    anchorX = location[0] + event.x
+                    anchorY = location[1] + event.y
                     startScrollY = scroll.scrollY
-                    moved = false
-                    overDelete = false
                     cancelDrag = finishDrag
                     true
                 }
                 MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP -> {
-                    rawX = event.rawX
+                    val rawX = event.rawX
                     rawY = event.rawY
-                    if (!moved && event.actionMasked == MotionEvent.ACTION_MOVE &&
-                        (abs(rawX - downRawX) > slop || abs(rawY - downRawY) > slop)
+                    val dx = rawX - downRawX
+                    val dy = rawY - downRawY
+                    if (preview == null && event.actionMasked == MotionEvent.ACTION_MOVE &&
+                        (abs(dx) > slop || abs(dy) > slop)
                     ) {
-                        moved = true
-                        target.bringToFront()
+                        // 原按鈕留在格內接收觸控，預覽置於面板上方、垃圾桶下方。
+                        val ghost = object : View(this@FloatingPanelService) {
+                            override fun onDraw(canvas: Canvas) = target.draw(canvas)
+                        }
+                        ghost.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                        panelWindow?.addView(ghost, 1, FrameLayout.LayoutParams(target.width, target.height, Gravity.TOP or Gravity.LEFT))
+                        preview = ghost
+                        target.alpha = 0f
                         deleteTarget.visibility = View.VISIBLE
                         target.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                     }
-                    if (moved) {
+                    preview?.let {
+                        it.translationX = rawX - anchorX
+                        it.translationY = rawY - anchorY
                         val inside = isOver(deleteTarget, rawX, rawY)
-                        if (inside && !overDelete) target.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                        overDelete = inside
-                        position()
+                        if (inside && !deleteTarget.isActivated) target.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                        deleteTarget.isActivated = inside
                         target.removeCallbacks(autoScroll)
-                        if (event.actionMasked == MotionEvent.ACTION_MOVE && !overDelete) target.postOnAnimation(autoScroll)
+                        if (event.actionMasked == MotionEvent.ACTION_MOVE && !inside) target.postOnAnimation(autoScroll)
                     }
                     if (event.actionMasked == MotionEvent.ACTION_MOVE) return@setOnTouchListener true
+                    val dragged = preview != null
+                    val remove = deleteTarget.isActivated
                     finishDrag()
-                    if (!moved) return@setOnTouchListener true
-                    if (overDelete) {
+                    if (!dragged) return@setOnTouchListener true
+                    if (remove) {
                         edit.remove(index)
                     } else {
-                        val metrics = gridMetrics(grid, workspace.width - workspace.paddingRight, workspace.height)
+                        val metrics = workspace.gridMetrics(grid)
+                        val params = target.layoutParams as FrameLayout.LayoutParams
+                        val left = params.leftMargin + dx.toInt()
+                        val top = params.topMargin + dy.toInt() + scroll.scrollY - startScrollY
                         val cell = PanelConfig.Cell(
-                            ((params.leftMargin - metrics.gap + metrics.stepX / 2) / metrics.stepX).coerceIn(0, grid.columns - span),
-                            ((params.topMargin - metrics.gap + metrics.stepY / 2) / metrics.stepY).coerceIn(0, grid.rows - 1)
+                            ((left - metrics.left + metrics.stepX / 2) / metrics.stepX).coerceIn(0, grid.columns - span),
+                            ((top - metrics.gap + metrics.stepY / 2) / metrics.stepY).coerceIn(0, grid.rows - 1)
                         )
                         edit.move(index, cell)
                     }
@@ -775,12 +791,6 @@ class FloatingPanelService : Service() {
                 }
                 MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> {
                     finishDrag()
-                    if (moved) {
-                        moved = false
-                        params.leftMargin = startX
-                        params.topMargin = startY
-                        target.layoutParams = params
-                    }
                     true
                 }
                 else -> false
@@ -797,13 +807,13 @@ class FloatingPanelService : Service() {
         return x * x + y * y <= radius * radius
     }
 
-    private fun gridMetrics(grid: PanelConfig.Grid, width: Int, height: Int): GridMetrics {
+    private fun FrameLayout.gridMetrics(grid: PanelConfig.Grid, width: Int = this.width, height: Int = this.height): GridMetrics {
         val gap = dp(8)
-        return GridMetrics(
-            gap,
-            max(gap + 1, (width - gap) / grid.columns),
-            max(gap + 1, (height - gap) / grid.rows)
-        )
+        val available = width - paddingLeft - paddingRight - gap
+        val stepX = max(gap + 1, available / grid.columns)
+        // FrameLayout 會另加 padding，編輯時只需在格線左側補一半的取整餘數。
+        val left = if (paddingLeft > 0) gap + (available - stepX * grid.columns).coerceAtLeast(0) / 2 else gap
+        return GridMetrics(gap, left, stepX, max(gap + 1, (height - gap) / grid.rows))
     }
 
     private fun toolBackground() = GradientDrawable().apply {
@@ -813,7 +823,10 @@ class FloatingPanelService : Service() {
 
     private fun deleteBallBackground() = GradientDrawable().apply {
         shape = GradientDrawable.OVAL
-        setColor(0xFFFF8200.toInt())
+        setColor(ColorStateList(
+            arrayOf(intArrayOf(android.R.attr.state_activated), intArrayOf()),
+            intArrayOf(0xFFC62828.toInt(), 0xFFFF8200.toInt())
+        ))
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -838,5 +851,5 @@ class FloatingPanelService : Service() {
     private fun isLandscape(): Boolean =
         resources.displayMetrics.widthPixels > resources.displayMetrics.heightPixels
 
-    private data class GridMetrics(val gap: Int, val stepX: Int, val stepY: Int)
+    private data class GridMetrics(val gap: Int, val left: Int, val stepX: Int, val stepY: Int)
 }

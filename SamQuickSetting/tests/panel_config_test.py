@@ -175,6 +175,34 @@ check(restored.layout == thirdLayout && restored.entries == thirdEntries)
 restored.removePanel()
 check(restored.number == 1 && restored.background.id == "carbon_blue")
 
+// 兩個同名按鈕之間有隱藏項，依可見索引移除時只影響指定面板與格位。
+val buttons = Context()
+val seed = p.beginEdit(buttons)
+val middle = PanelConfig.Cell(1, 1)
+check(seed.add("setting:torch", first))
+check(seed.add("app:demo", middle) && seed.toggleHidden(1))
+check(seed.add("setting:torch", last))
+seed.addPanel()
+check(seed.add("setting:torch", last) && seed.save(buttons))
+val otherPage = seed.page(2)
+val unchanged = buttons.prefs.all
+val discard = p.beginEdit(buttons)
+discard.select(1)
+discard.remove(0)
+check(discard.layout.cells == listOf(last) && discard.page(2) == otherPage)
+check(buttons.prefs.writes == 1 && buttons.prefs.all == unchanged)
+
+val removal = p.beginEdit(buttons)
+check(removal.number == 2 && removal.page(1) == seed.page(1))
+removal.select(1)
+removal.remove(1)
+check(removal.save(buttons) && buttons.prefs.writes == 2)
+val reopened = p.beginEdit(buttons)
+check(reopened.number == 1 && reopened.count == 2 && reopened.page(2) == otherPage)
+check(reopened.layout.items == listOf("setting:torch") && reopened.layout.cells == listOf(first))
+check(reopened.entries == listOf(PanelConfig.Entry("setting:torch"), PanelConfig.Entry("app:demo", middle)))
+check(reopened.toggleHidden(1) && reopened.layout.cells == listOf(first, middle))
+
 // 超量舊資料可讀、可減量，不可再加入。
 val legacy = Context()
 legacy.prefs.data["panel_count"] = 1
